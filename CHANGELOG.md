@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- `overlaps`: pass 2 (embeddings) is now opt-in (`--embed`); pairs whose bodies touch SQL/HTTP/argparse/`await`, and JS/TS pass-1 pairs, are demoted (hidden, listed by `--all`, JSON `demoted`/`pairs_demoted_hidden`). On a 161-pair labelled corpus (`evals/overlaps/`, model-labelled, one repo) rows 161→55, precision 0.18→0.47, recall 29→26 of 29.
+
 ### Added
 - `cycles`: each cycle lists its ties (import edges, cost = distinct imported names) with the `cheapest cut` and shortest circle; `allowed_cycles` entries now cover any subset cycle; advisory `kind: package` cycles between sibling packages. Hard cycles take their cut/circle from top-level (blocking) edges only; `--json` gains `unparsed` and a run that skipped unparseable files no longer claims a clean result. Logic ported from deslop-please (MIT).
 - `architecture/shallow-module` and `architecture/wide-directory` (warnings, `scan`/`ci`): functions-only shallow-interface rule (outside use is resolved to the defining module and must be a real use, not an import) and >15-member directories, with a committed oracle in `examples/architecture-fixture/`.
