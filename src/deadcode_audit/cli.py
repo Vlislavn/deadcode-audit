@@ -199,10 +199,11 @@ def _cmd_overlaps(args: argparse.Namespace) -> int:
         threshold=args.threshold,
         top=args.top,
         min_tokens=args.min_tokens,
-        no_embed=args.no_embed,
+        no_embed=not args.embed,
         model=args.model,
         as_json=args.json,
         paths=args.paths,
+        show_all=args.all,
     )
 
 
@@ -355,15 +356,17 @@ def _add_audit_commands(subparsers: Any) -> None:
     overlaps_parser.add_argument("--top", type=int, default=50, help="Keep the top N pairs (<= 0 = all)")
     overlaps_parser.add_argument("--min-tokens", type=int, default=40)
     overlaps_parser.add_argument(
-        "--no-embed",
+        "--embed",
         action="store_true",
-        help="Pass 1 only (deterministic struct+api); default also runs pass 2, embedding candidates",
+        help="Also run pass 2, embedding candidates (opt-in: on the labelled corpus it found 0 real pairs pass 1 missed)",
     )
+    overlaps_parser.add_argument("--no-embed", action="store_true", help="Pass 1 only (the default; kept for compatibility)")
     overlaps_parser.add_argument(
         "--model",
         default="codesage/codesage-small-v2",
         help="Pass-2 HF code-embedding model id ([embeddings] extra); codesage-small-v2 (pinned) by default",
     )
+    overlaps_parser.add_argument("--all", action="store_true", help="Also list demoted pairs (bodies that touch SQL/HTTP/argparse/await; JS/TS pass 1), tagged with the reason")
     overlaps_parser.add_argument("--json", action="store_true", help="JSON output")
 
     # On-demand, advisory: whole-tree dead-symbol reachability scan (every runtime public symbol, NOT diff-scoped).

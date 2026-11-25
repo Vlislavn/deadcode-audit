@@ -194,9 +194,9 @@ def _patch_corpus(monkeypatch: pytest.MonkeyPatch, embedder) -> list[str]:
     return calls
 
 
-def test_cli_default_runs_pass2_with_pinned_model(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_embed_runs_pass2_with_pinned_model(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     calls = _patch_corpus(monkeypatch, lambda _m: _fake_embed)
-    assert main(["overlaps", "--json", "--min-tokens", "1"]) == 0
+    assert main(["overlaps", "--embed", "--json", "--min-tokens", "1"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert calls == ["codesage/codesage-small-v2"]
     assert payload["embed_active"] is True
@@ -211,7 +211,7 @@ def test_cli_falls_back_to_pass1_with_one_warning_when_model_missing(
         raise ImportError("No module named 'torch'")
 
     _patch_corpus(monkeypatch, missing)
-    assert main(["overlaps", "--json", "--min-tokens", "1"]) == 0
+    assert main(["overlaps", "--embed", "--json", "--min-tokens", "1"]) == 0
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
     assert payload["embed_active"] is False and payload["embed_pairs"] == []
@@ -235,7 +235,7 @@ def test_cli_any_embed_exception_falls_back_to_pass1_with_one_warning_naming_the
         return broken_embed
 
     _patch_corpus(monkeypatch, load)
-    assert main(["overlaps", "--json", "--min-tokens", "1"]) == 0
+    assert main(["overlaps", "--embed", "--json", "--min-tokens", "1"]) == 0
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
     assert payload["embed_active"] is False and payload["model"] is None and payload["embed_pairs"] == []

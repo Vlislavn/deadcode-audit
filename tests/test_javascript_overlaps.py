@@ -66,6 +66,7 @@ def test_no_embed_compares_js_with_ts_but_never_python_with_js(
                 "overlaps",
                 "src",
                 "--no-embed",
+                "--all",
                 "--json",
                 "--top",
                 "0",
@@ -110,6 +111,7 @@ def test_actual_source_slices_are_passed_to_the_shared_embedder_with_counts_and_
             [
                 "overlaps",
                 "src",
+                "--embed",
                 "--json",
                 "--top",
                 "0",

@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING
 
 from deadcode_audit import config, javascript, layout, scan
 from deadcode_audit.framework import safe_parse
-from deadcode_audit.overlap import blind, clones
+from deadcode_audit.overlap import blind, clones, shape
 
 if TYPE_CHECKING:
     import numpy as np
@@ -59,6 +59,7 @@ class _SourcedFunc:
     record: clones.FuncRecord
     source: str
     blind_source: str = ""  # identifier-blind source (blind.py) for the second embedding signal; "" -> use ``source``
+    effects: frozenset[str] = frozenset()  # shape.python_effects atoms; empty for JS/TS
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,7 @@ class OverlapPair:
     embed: float | None
     a_input: dict | None = None
     b_input: dict | None = None
+    demoted: tuple[str, ...] = ()  # reasons (shape atoms) this pair is hidden from the default list; () = shown
 
 
 def build_corpus(paths: list[str] | None = None) -> list[_SourcedFunc]:
@@ -118,7 +120,8 @@ def build_corpus(paths: list[str] | None = None) -> list[_SourcedFunc]:
                                            calls=clones.invocation_remainders(node, len(tokens)))
                 # Fail-open: a None segment (rare, position-less node) -> "" -> deterministic-only for this fn.
                 segment = ast.get_source_segment(source, node) or ""
-                funcs.append(_SourcedFunc(record=record, source=segment, blind_source=blind.python_blind(segment) or ""))
+                funcs.append(_SourcedFunc(record=record, source=segment, blind_source=blind.python_blind(segment) or "",
+                                          effects=shape.python_effects(node)))
     return funcs
 
 
@@ -183,6 +186,11 @@ def _count_skipped_containment(funcs: list[_SourcedFunc], min_tokens: int) -> in
     )
 
 
+def _informational(first: _SourcedFunc, second: _SourcedFunc) -> frozenset[str]:
+    """JS/TS pass-1 pairs are informational: on the labelled corpus 1 of 24 was worth extracting (React render/callback shapes)."""
+    return frozenset({"js-ts"}) if first.record.language != "python" else frozenset()
+
+
 def _pair(first: _SourcedFunc, second: _SourcedFunc, combined: float, struct: float, api: float,
           embed: float | None, *, identities: bool = False) -> OverlapPair:
     return OverlapPair(
@@ -191,6 +199,7 @@ def _pair(first: _SourcedFunc, second: _SourcedFunc, combined: float, struct: fl
         round(combined, 3), round(struct, 3), round(api, 3), round(embed, 3) if embed is not None else None,
         _input_identity(first) if identities else None,
         _input_identity(second) if identities else None,
+        tuple(sorted(first.effects | second.effects | _informational(first, second))),
     )
 
 
@@ -313,17 +322,19 @@ def _blind_median_cut(chosen: list[tuple[int, int]], survivors: list[_SourcedFun
 
 def _pair_line(pair: OverlapPair) -> str:
     embed_str = str(pair.embed) if pair.embed is not None else "n/a"
+    tag = f"  (demoted: {', '.join(pair.demoted)})" if pair.demoted else ""
     return (
         f"  {pair.combined:<6} {pair.a_file}:{pair.a_line} '{pair.a_symbol}'  <->  "
         f"{pair.b_file}:{pair.b_line} '{pair.b_symbol}'   "
-        f"[struct {pair.struct} api {pair.api} embed {embed_str}]"
+        f"[struct {pair.struct} api {pair.api} embed {embed_str}]{tag}"
     )
 
 
 def _render_human(pairs: list[OverlapPair], embed_pairs: list[OverlapPair], *, embed_active: bool, threshold: float,
-                  model: str) -> str:
+                  model: str, demoted: int = 0) -> str:
     detail = f"pass 2 model {model}" if embed_active else "pass 1 only, embed n/a"
-    lines = [f"overlaps audit: {len(pairs)} pair(s) >= {threshold}  ({detail})"]
+    hidden = f"; {demoted} demoted pair(s) hidden, --all lists them" if demoted else ""
+    lines = [f"overlaps audit: {len(pairs)} pair(s) >= {threshold}  ({detail}{hidden})"]
     lines += [_pair_line(p) for p in pairs] or ["  no overlapping pairs above threshold"]
     if embed_active:
         lines.append(f"embedding candidates not in pass 1: {len(embed_pairs)}  (ranked by cosine)")
@@ -339,6 +350,7 @@ def _pair_json(p: OverlapPair) -> dict[str, object]:
         "struct": p.struct,
         "api": p.api,
         "embed": p.embed,
+        "demoted": list(p.demoted),
     }
 
 
@@ -378,7 +390,7 @@ def _language_payload(corpus: list[_SourcedFunc], *, min_tokens: int, embed_acti
 
 
 def run(*, threshold: float, top: int, min_tokens: int, no_embed: bool, model: str, as_json: bool,
-        paths: list[str] | None = None) -> int:
+        paths: list[str] | None = None, show_all: bool = False) -> int:
     """Build the corpus, run pass 1 (+ pass 2 unless ``no_embed``/unavailable), render, ALWAYS return 0."""
     corpus = build_corpus(paths)  # before the model load: a parse refusal must not pay for it
     if not corpus:
@@ -398,7 +410,10 @@ def run(*, threshold: float, top: int, min_tokens: int, no_embed: bool, model: s
         except Exception as error:  # noqa: BLE001 - a failing model run also falls back to pass 1
             _warn_embed_skipped(model, error)
             embed_fn = None
-    pairs, embed_pairs = (all_pairs[:top], all_embed[:top]) if top > 0 else (all_pairs, all_embed)
+    listed, listed_embed = ((all_pairs, all_embed) if show_all
+                            else ([p for p in all_pairs if not p.demoted], [p for p in all_embed if not p.demoted]))
+    demoted_total = (len(all_pairs) - len(listed)) + (len(all_embed) - len(listed_embed))
+    pairs, embed_pairs = (listed[:top], listed_embed[:top]) if top > 0 else (listed, listed_embed)
     embed_active = embed_fn is not None
     if as_json:
         from deadcode_audit.overlap import overlap_embed
@@ -415,6 +430,7 @@ def run(*, threshold: float, top: int, min_tokens: int, no_embed: bool, model: s
             "functions_embedded": eligible if embed_active else 0,
             "functions_compared": eligible,
             "pairs_above_threshold": len(all_pairs),
+            "pairs_demoted_hidden": demoted_total,
             "embed_pairs_total": len(all_embed),
             "identifier_blind": embed_active and use_blind,
             "min_tokens": min_tokens,
@@ -425,5 +441,6 @@ def run(*, threshold: float, top: int, min_tokens: int, no_embed: bool, model: s
             payload.update(_language_payload(corpus, min_tokens=min_tokens, embed_active=embed_active))
         print(json.dumps(payload, indent=2))
     else:
-        print(_render_human(pairs, embed_pairs, embed_active=embed_active, threshold=threshold, model=model))
+        print(_render_human(pairs, embed_pairs, embed_active=embed_active, threshold=threshold, model=model,
+                                demoted=demoted_total))
     return 0
