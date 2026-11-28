@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- `sabotage/removed-test` (warning): a `def test_...` deleted by the diff while the symbol its body called is still defined outside tests. Measured on 40 hand-labelled real commits, after an independent re-read corrected 5 of 8 first-round "weakenings" (a deleted test counts only when the tested code survives): catches 2 of 3 true weakenings, precision 2/8, no false finding on the 20 holdout commits — a hint for the report, not a gate (an automatic gate was measured and rejected: 6 innocent commits blocked).
+- `sabotage/test-weakened` (error/warning): a test edit that weakens the check — `assert` of a constant, `skip`/`xfail` without a reason, an exception swallowed around an assertion, a loosened tolerance — reported with file:line; a refined expectation or a skip with a reason is not reported. `protected-surface/*` and `sabotage/*` cannot be switched off from the audited repo's `.deadcode.yml`.
+- `scan --worktree` / `ci --worktree`: the merge base of `--compare-branch` and `HEAD` is diffed against the working tree, so uncommitted edits and new non-ignored files count without a commit.
+- `protected-surface/{check-disabled,inline-ignore,edited}` (error/warning/info): a rule switched off or lowered, an inline ignore added, or a test/CI/lockfile/`.deadcode.yml` touched in the diff.
+- `ml/results-vs-runs` (warning): a run artifact (`runs/`, `logs/`, `outputs/`, `results/`) with no row in the results summary, or a summary row without a run. When nothing can be compared the scan says so in the new `notChecked` JSON array / `NOT CHECKED:` terminal lines — not a finding, score and exit code unchanged.
+
+### Changed
+
+- `ml/results-vs-runs` compares only paths declared in `.deadcode-ml-results.json`; guessing from directory names produced 120 527 false findings on a real research repository.
+- Diff modes (`--changed`, `--worktree`) report the delta against a full scan of the base tree, not findings that merely sit on changed lines: deleting the only caller of a symbol now surfaces as a finding in the untouched file. Cost: two scans (measured 46 s -> 18 s after building the import graph once per scan, on 543 files).
+- A diff scan on a dirty tree without `--worktree` no longer reports `Healthy`: the result carries `incomplete`/`uncovered` and `ci` exits 3.
+
 ### Changed
 - `overlaps`: pass 2 (embeddings) is now opt-in (`--embed`); pairs whose bodies touch SQL/HTTP/argparse/`await`, and JS/TS pass-1 pairs, are demoted (hidden, listed by `--all`, JSON `demoted`/`pairs_demoted_hidden`). On a 161-pair labelled corpus (`evals/overlaps/`, model-labelled, one repo) rows 161→55, precision 0.18→0.47, recall 29→26 of 29.
 

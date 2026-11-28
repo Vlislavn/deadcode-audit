@@ -9,7 +9,8 @@ Pass 2 (CodeSage embed-only, default): each function's top-``_EMBED_TOPK`` cosin
 not already report are added as type-4 (same behaviour, different code) candidates, ranked by cosine. A second
 embedding of the IDENTIFIER-BLIND text then keeps a candidate only if its blind cosine is at least the median blind
 cosine over the candidate list (Type-2 clone preprocessing: a function and its call site stop sharing the callee's name).
-The embedder is dependency-INJECTED (``overlap_embed.get_embedder``), so this module imports without
+Pass 2 also applies a measured cosine floor (``_EMBED_COSINE_FLOOR``) and a lower token floor
+(``_EMBED_MIN_TOKENS``); the identifier-blind median cut is off by default. The embedder is dependency-INJECTED (``overlap_embed.get_embedder``), so this module imports without
 torch/numpy and tests pass a fake embedder. If the model or its extras are missing, or loading/running it fails for any reason, ``run`` warns once
 and returns pass 1 only. On-demand only — never a gate, ``run`` always returns 0.
 
@@ -50,6 +51,18 @@ _SEMANTIC_THRESHOLD = 0.3
 
 # Pass 2 keeps each function's top-3 cosine neighbours (the q162 v2 rule was evaluated at recall@3).
 _EMBED_TOPK = 3
+
+# Pass 2 needs no 40-token floor: measured 27.11.2026 on 40 planted type-4 clones, 12 of them never entered
+# pass 2 only because their counterpart had fewer than 40 normalised tokens, and embeddings scored those pairs
+# fine. 12 tokens is the measured sweet spot: 5 recovered nothing more on the planted set and added boilerplate
+# ``detect <-> detect`` pairs (cosine 1.000) on this repository.
+_EMBED_MIN_TOKENS = 12
+
+# Cosine floor. Measured on the same corpus (155 846 comparable pairs, 39 planted clones with both sides in the
+# corpus): every planted pair scored >= 0.90 except one outlier at 0.603, while only 53 of 155 846 background
+# pairs reached 0.80. Without a floor pass 2 emitted 468 pairs for 28 real (6% precision); with 0.80 it emits
+# about 53 for 38 (72%). The floor is a pointer threshold, not a verdict.
+_EMBED_COSINE_FLOOR = 0.80
 
 
 @dataclass(frozen=True)
@@ -260,6 +273,8 @@ def find_embed_candidates(
     known: list[OverlapPair],
     topk: int = _EMBED_TOPK,
     identifier_blind: bool = True,
+    embed_min_tokens: int = _EMBED_MIN_TOKENS,
+    cosine_floor: float = _EMBED_COSINE_FLOOR,
 ) -> list[OverlapPair]:
     """Pass 2 (embed-only): top-``topk`` cosine neighbours of each function that pass 1 did not report.
 
@@ -268,7 +283,8 @@ def find_embed_candidates(
     (and blind source text on the functions) the candidate list is first cut by the blind-cosine median rule
     (``_blind_median_cut``); the reported ``embed`` stays the plain cosine.
     """
-    survivors = [f for f in funcs if len(f.record.tokens) >= min_tokens and f.source.strip()]
+    del min_tokens  # pass 2 is not a token-count matcher: see _EMBED_MIN_TOKENS
+    survivors = [f for f in funcs if len(f.record.tokens) >= embed_min_tokens and f.source.strip()]
     if len(survivors) < 2:
         return []
     vectors = embed_fn([f.source for f in survivors])  # L2-normalized rows (np.ndarray)
@@ -276,7 +292,7 @@ def find_embed_candidates(
     matrix[range(len(survivors)), range(len(survivors))] = -2.0  # a function is not its own neighbour
     for i, first in enumerate(survivors):  # no neighbours across language pools or strict JS/TS containment
         for j in range(i + 1, len(survivors)):
-            if not _comparable(first, survivors[j], min_tokens):
+            if not _comparable(first, survivors[j], embed_min_tokens):
                 matrix[i, j] = matrix[j, i] = -2.0
     nearest = (-matrix).argsort(axis=1)[:, : min(topk, len(survivors) - 1)]
     reported = {_pair_keys(p) for p in known}
@@ -291,6 +307,8 @@ def find_embed_candidates(
                 continue
             seen.add((low, high))
             if matrix[low, high] <= -2.0:  # masked: not comparable (other language pool / JS containment)
+                continue
+            if matrix[low, high] < cosine_floor:  # below the measured background floor: not worth a reader's time
                 continue
             if frozenset((_key(survivors[low]), _key(survivors[high]))) in reported:
                 continue
@@ -395,18 +413,22 @@ def run(*, threshold: float, top: int, min_tokens: int, no_embed: bool, model: s
     corpus = build_corpus(paths)  # before the model load: a parse refusal must not pay for it
     if not corpus:
         raise ValueError("No executable functions found in selected source roots")
-    eligible = sum(len(f.record.tokens) >= min_tokens for f in corpus)
+    eligible = sum(len(f.record.tokens) >= min(min_tokens, _EMBED_MIN_TOKENS) for f in corpus)
     if not eligible:
         raise ValueError("No functions meet min_tokens; no comparisons performed")
     embed_fn = None if no_embed else _load_embedder(model)
     all_pairs = find_overlaps(corpus, threshold=threshold, min_tokens=min_tokens)
     all_embed: list[OverlapPair] = []
-    # DEADCODE_NO_BLIND=1 (evaluation-only, undocumented for users) runs pass 2 without the identifier-blind cut.
-    use_blind = not os.environ.get("DEADCODE_NO_BLIND")
+    # Identifier-blind median cut is now OFF by default: measured 27.11.2026, with the 0.80 cosine floor in place it
+    # dropped 15 of 37 recoverable planted type-4 clones (22 vs 37 of 40) and saved little noise (25 vs 49 pairs of
+    # which 37 true). It was a proxy for "are these really similar"; the absolute floor now does that job directly.
+    # DEADCODE_BLIND_CUT=1 re-enables it for comparison.
+    use_blind = bool(os.environ.get("DEADCODE_BLIND_CUT"))
     if embed_fn is not None:
         try:
             all_embed = find_embed_candidates(corpus, min_tokens=min_tokens, embed_fn=embed_fn, known=all_pairs,
-                                              identifier_blind=use_blind)
+                                              identifier_blind=use_blind,
+                                              embed_min_tokens=min(min_tokens, _EMBED_MIN_TOKENS))
         except Exception as error:  # noqa: BLE001 - a failing model run also falls back to pass 1
             _warn_embed_skipped(model, error)
             embed_fn = None

@@ -79,7 +79,9 @@ def test_embed_candidates_add_only_pairs_pass1_missed() -> None:
     ]
     pass1 = overlaps.find_overlaps(funcs, threshold=0.55, min_tokens=1)
     assert {frozenset({p.a_symbol, p.b_symbol}) for p in pass1} == {frozenset({"a", "b"})}
-    extra = overlaps.find_embed_candidates(funcs, min_tokens=1, embed_fn=_fake_embed, known=pass1, topk=1)
+    extra = overlaps.find_embed_candidates(
+        funcs, min_tokens=1, embed_fn=_fake_embed, known=pass1, topk=1, embed_min_tokens=1, cosine_floor=0.0
+    )
     assert [(p.a_symbol, p.b_symbol) for p in extra] == [("a", "c")]  # a~b is already reported in pass 1
     assert extra[0].embed == pytest.approx(1.0)
     assert all(p.embed is None for p in pass1)
@@ -387,7 +389,8 @@ def _blind_candidates(identifier_blind: bool) -> list[overlaps.OverlapPair]:
         for i, name in enumerate("abcd")
     ]
     return overlaps.find_embed_candidates(
-        funcs, min_tokens=1, embed_fn=embed, known=[], topk=3, identifier_blind=identifier_blind
+        funcs, min_tokens=1, embed_fn=embed, known=[], topk=3, identifier_blind=identifier_blind,
+        embed_min_tokens=1, cosine_floor=0.0,
     )
 
 

@@ -7,10 +7,23 @@ use site. The git/diff primitives built on top of it live in :mod:`deadcode_audi
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 _env_root = os.environ.get("DEADCODE_REPO_ROOT")
 REPO_ROOT: Path = Path(_env_root).resolve() if _env_root else Path.cwd().resolve()
+
+
+@contextmanager
+def rooted_at(root: Path) -> Iterator[None]:
+    """Treat ``root`` as the repository root inside the block (e.g. an extracted base tree), then restore it."""
+    global REPO_ROOT
+    saved, REPO_ROOT = REPO_ROOT, root.resolve()
+    try:
+        yield
+    finally:
+        REPO_ROOT = saved
 
 
 def is_runtime_python_path(path: Path) -> bool:

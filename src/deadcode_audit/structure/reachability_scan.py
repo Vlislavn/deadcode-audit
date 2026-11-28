@@ -217,11 +217,11 @@ def _string_constants(source: str) -> list[tuple[str, str, int]]:
     return found
 
 
-def _owner_module(sites: list[tuple[Path, str, int]], corpus_text: dict[Path, str]) -> Path | None:
-    """The duplicated constant's natural home: the module the other duplicating modules (transitively) import.
+def _import_graph(corpus_text: dict[Path, str]) -> tuple[set[str], dict[str, set[str]]]:
+    """Import edges over the whole runtime corpus, computed once per scan.
 
-    Ties break on how many modules import it directly; a still-tied top is undecidable -> None (the message
-    then just lists the locations).
+    Measured 2026-11-27 with cProfile on agent-skills: rebuilding this graph for every duplicated constant
+    called ``collect_module_facts`` 19 006 times and took 78 of 128 profiled seconds (48M ``ast.walk`` calls).
     """
     facts = [collect_module_facts(text, path) for path, text in corpus_text.items()]
     known = {fact.dotted for fact in facts}
@@ -230,7 +230,15 @@ def _owner_module(sites: list[tuple[Path, str, int]], corpus_text: dict[Path, st
         for module, name, _alias in fact.from_imports:
             edges[fact.dotted] |= {m for m in (module, f"{module}.{name}") if m in known}
         edges[fact.dotted] |= {module for module, _alias in fact.plain_imports if module in known}
+    return known, edges
 
+
+def _owner_module(sites: list[tuple[Path, str, int]], known: set[str], edges: dict[str, set[str]]) -> Path | None:
+    """The duplicated constant's natural home: the module the other duplicating modules (transitively) import.
+
+    Ties break on how many modules import it directly; a still-tied top is undecidable -> None (the message
+    then just lists the locations).
+    """
     def reachable(start: str) -> set[str]:
         seen: set[str] = set()
         todo = [start]
@@ -263,11 +271,12 @@ def duplicate_constant_diagnostics(files: list[Path]) -> list[Diagnostic]:
         for name, value, line in _string_constants(text):
             by_value[value].append((path, name, line))
     scanned = set(files)
+    known, edges = _import_graph(corpus_text)
     diagnostics: list[Diagnostic] = []
     for value, sites in by_value.items():
         if len({path for path, _name, _line in sites}) < 2:
             continue  # repeated inside ONE module is that module's own business
-        owner = _owner_module(sites, corpus_text)
+        owner = _owner_module(sites, known, edges)
         shown = value if len(value) <= 40 else value[:37] + "..."
         for path, name, line in sites:
             if path == owner or path not in scanned:

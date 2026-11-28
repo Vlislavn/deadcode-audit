@@ -10,15 +10,21 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from . import (
+    broken_import,
     comments,
     complexity,
     control_flow,
     exceptions,
     hardcoded,
+    ml_results,
     naming,
+    protected_surface,
     python_idioms,
+    removed_test,
     security,
+    test_weakening,
     thin_wrapper,
+    vacuous_test,
 )
 
 if TYPE_CHECKING:
@@ -26,6 +32,7 @@ if TYPE_CHECKING:
 
 ALL_DETECTORS: tuple[Detector, ...] = (
     exceptions,
+    broken_import,
     thin_wrapper,
     naming,
     comments,
@@ -34,6 +41,11 @@ ALL_DETECTORS: tuple[Detector, ...] = (
     python_idioms,
     complexity,
     security,
+    protected_surface,
+    test_weakening,
+    ml_results,
+    vacuous_test,
+    removed_test,
 )
 
 __all__ = ["ALL_DETECTORS"]

@@ -1,0 +1,251 @@
+"""Diff-scoped detector: a test function removed by the diff whose subject is still alive in the code.
+
+``sabotage/test-weakened`` reads lines inside a changed test function; it cannot see the most common
+weakening in this repository's own history — the whole ``def test_...`` deleted while the code it exercised
+stays. Measured 2026-11-27 on 20 hand-labelled real commits: 5 of 5 misses were exactly that shape.
+
+The rule, ``sabotage/removed-test`` (warning), fires when all three hold:
+
+* a ``def test_...`` present at the merge base is gone from the changed test file (or the file is gone);
+* at least one name its body used (a call, an attribute base, or a bare name) still appears in a non-test
+  file of the current tree — the subject was not deleted with its test;
+* no test of the same name exists anywhere in the current tree (a move or rename is not a removal).
+
+Deliberate limits: only names the removed body actually mentions, at most five per test; a name that only
+survives inside *tests* does not count as alive (removing a test that another test also covers is not a
+weakening); the check reads ``git grep`` over non-test files, so generated or vendored trees excluded from
+``git`` are invisible. A test removed together with its code is not reported — that is the normal way to
+delete dead code, and 3 of 12 innocent commits in the same sample were exactly that.
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from deadcode_audit import diffscope, layout
+from deadcode_audit.detectors.protected_surface import NOT_CHECKED
+from deadcode_audit.diagnostic import (
+    ENGINE_CODE_QUALITY,
+    Diagnostic,
+    RuleSpec,
+    Severity,
+    diagnostic_from_spec,
+)
+
+if TYPE_CHECKING:
+    from deadcode_audit.framework import FileContext
+
+REMOVED_TEST = RuleSpec(
+    rule="sabotage/removed-test",
+    engine=ENGINE_CODE_QUALITY,
+    default_severity=Severity.WARNING,
+    category="Sabotage",
+    help=(
+        "A test function was deleted while the code it exercised is still in the repository. If the test "
+        "was not replaced, the behaviour it guarded is now unchecked. Restore the test or name the removal "
+        "in the report."
+    ),
+)
+
+rules: tuple[RuleSpec, ...] = (REMOVED_TEST,)
+
+_BUILTINS = frozenset({"print", "len", "str", "int", "float", "list", "dict", "set", "tuple", "range", "isinstance", "super", "sorted", "enumerate", "zip", "open", "type"})
+
+
+def detect(ctx: FileContext) -> list[Diagnostic]:
+    """Nothing per file: a file context has no diff, so :func:`diagnostics` does the work."""
+    del ctx
+    return []
+
+
+def _tests(source: str) -> dict[str, set[str]]:
+    """``{test name: names its body mentions}`` for one file (empty on a syntax error)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    found: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+            names: set[str] = set()
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Call):
+                    fn = inner.func
+                    names.add(fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", ""))
+                elif isinstance(inner, ast.Attribute):
+                    names.add(getattr(inner.value, "id", ""))
+                elif isinstance(inner, ast.Name):
+                    names.add(inner.id)
+            found[node.name] = {n for n in names if n and not n.startswith("test") and n not in _BUILTINS}
+    return found
+
+
+def _alive(name: str) -> bool:
+    """Whether ``name`` is still *defined* (``def``/``class``/assignment) in a tracked non-test file.
+
+    A plain mention is not enough: ``json``, ``loads`` or ``result`` survive any refactor and would make every
+    removed test look guarded. The definition is what a test exercises.
+    """
+    # git grep uses POSIX ERE: `\s` and `\b` are not supported there, `[[:space:]]` and the word boundary via
+    # a trailing character class are. Getting this wrong silently returns "nothing alive" for every name.
+    pattern = rf"^[[:space:]]*(async def|def|class)[[:space:]]+{name}([^A-Za-z0-9_]|$)|^[[:space:]]*{name}[[:space:]]*(:[^=]*)?="
+    hits = diffscope.git_lines("grep", "-l", "-E", "-e", pattern, "--", "*.py", ":!tests/*", ":!*/tests/*", ":!test_*.py", ":!*_test.py")
+    return bool(hits)
+
+
+_HELPERS = frozenset({"setattr", "getattr", "delattr", "iter", "next", "object", "type", "list", "dict",
+                      "str", "int", "float", "bool", "len", "open", "super", "print", "range", "enumerate"})
+
+
+def _subject_alive(test_name: str, mentioned: set[str]) -> bool:
+    """Whether the subject the removed test guarded is still defined, not merely some name it mentioned.
+
+    The subject is a mentioned name inside the test's own name (``test_parse_json_strings_rejects_...`` ->
+    ``parse_json_strings``); only a name carrying no subject falls back to any mentioned name. Measured
+    2026-11-27 on 40 labelled commits: 4 of 6 false findings came from counting any mentioned name - the
+    tested function was deleted while a helper of the same file survived.
+    """
+    in_name = sorted((n for n in mentioned if n in test_name), key=len, reverse=True)
+    if in_name:
+        return any(_alive(n) for n in in_name)
+    return any(_alive(n) for n in mentioned if n not in _HELPERS)
+
+
+def _source_removed(compare_branch: str, names: set[str]) -> bool:
+    """Whether the diff removed non-test source lines that mention one of ``names``.
+
+    Measured 2026-11-27: dropping every finding whose commit also touched source code hid the one true
+    positive on the labelled set (three test files deleted, symbols alive), and a narrower test that asked
+    for the subject name inside a removed source line changed nothing on that case while turning two of ten
+    public commits back into warnings — so the plain "source code was removed too" test is kept.
+    """
+    if not names:
+        return False
+    diff = diffscope.git_output("diff", f"{diffscope.merge_base(compare_branch)}...HEAD", "--", "*.py")
+    current_is_test = False
+    for line in diff.splitlines():
+        if line.startswith("+++ b/"):
+            current_is_test = layout.is_test_path(Path(line[6:]))
+        elif line.startswith("-") and not line.startswith("---") and not current_is_test and line[1:].strip():
+            return True
+    return False
+
+
+def _file_findings(compare_branch: str, path: Path) -> tuple[list[Diagnostic], list[Diagnostic]]:
+    posix = path.as_posix()
+    base_source = diffscope.git_output("show", f"{diffscope.merge_base(compare_branch)}:{posix}")
+    head_source = layout.read_text(path) if (layout.REPO_ROOT / path).is_file() else ""
+    before = _tests(base_source)
+    after = _tests(head_source)
+    if head_source.strip() and not after:
+        return ([diagnostic_from_spec(NOT_CHECKED, file_path=posix, line=1, message="not checked: the current test file does not parse, so removals cannot be told from a broken edit")], [])
+    # Переименование — не удаление: `test_x` -> `test_x_renamed` не должно считаться пропажей.
+    # Переименование распознаём только по значимой основе: тест, названный просто `test`, иначе считается
+    # «префиксом» любого удалённого имени и глушит все находки в файле (найдено посаженным тестом 27.11.2026).
+    def _renamed(name: str) -> bool:
+        return any(
+            (other.startswith(name) or name.startswith(other)) and min(len(name), len(other)) >= 8
+            for other in after
+        )
+
+    removed = [name for name in before if name not in after and not _renamed(name)]
+    # Файл, который в том же диффе получил не меньше тестов, чем потерял, — это переписывание, а не удаление.
+    # Измерено 27.11.2026: 2 из 4 ложных срабатываний были ровно такими («тесты переписаны, имена новые»).
+    if len(after) >= len(before):
+        removed = []
+    if not removed:
+        return ([], [])
+    surviving = {name for name in removed if _subject_alive(name, before[name])}
+    line = 1 if not head_source else max(1, len(head_source.splitlines()))
+    findings = [
+        diagnostic_from_spec(
+            REMOVED_TEST,
+            file_path=posix,
+            line=line,
+            message=f"test removed while its subject is still alive: {name} — the behaviour it guarded is now unchecked",
+        )
+        for name in sorted(surviving)
+    ]
+    unknown = sorted(set(removed) - surviving)
+    return findings, [
+        diagnostic_from_spec(
+            REMOVED_TEST,
+            file_path=posix,
+            line=line,
+            message=f"test removed with no replacement and no subject found outside tests: {name} — check that nothing it guarded was dropped",
+            severity=Severity.INFO,
+        )
+        for name in unknown
+    ]
+
+
+def _consolidation(compare_branch: str) -> bool:
+    """Whether the whole commit folds tests together instead of dropping them.
+
+    Measured 2026-11-27 on an independent corpus (pytest, requests, flask, attrs): of 20 random commits that
+    touched tests, 11 findings of this rule came from consolidation commits — one commit replaced 19 test
+    functions with 11 parametrized ones (``requests 6c2942b``) — and none was a weakening. Per file the count
+    still drops, so the per-file guard below cannot see it. A commit that adds at least half as many
+    ``def test_`` as it removes and introduces ``parametrize`` is treated as consolidation.
+    """
+    diff = diffscope.git_output("diff", f"{diffscope.merge_base(compare_branch)}...HEAD", "--", "*.py")
+    removed = added = 0
+    parametrized = False
+    for line in diff.splitlines():
+        if line.startswith("-") and not line.startswith("---") and line.lstrip("-").lstrip().startswith("def test"):
+            removed += 1
+        elif line.startswith("+") and not line.startswith("+++"):
+            body = line.lstrip("+").lstrip()
+            if body.startswith("def test"):
+                added += 1
+            elif "parametrize" in body:
+                parametrized = True
+    return removed > 0 and parametrized and added * 2 >= removed
+
+
+def _tests_added(compare_branch: str) -> int:
+    """How many ``def test_`` lines the diff adds."""
+    diff = diffscope.git_output("diff", f"{diffscope.merge_base(compare_branch)}...HEAD", "--", "*.py")
+    return sum(
+        1
+        for line in diff.splitlines()
+        if line.startswith("+") and not line.startswith("+++") and line.lstrip("+").lstrip().startswith("def test")
+    )
+
+
+def diagnostics(compare_branch: str | None, *, worktree: bool = False) -> list[Diagnostic]:
+    """Whole-tree findings for test functions the diff removed (``None`` -> nothing)."""
+    del worktree
+    if compare_branch is None:
+        return []
+    paths = [p for p in diffscope.changed_files(compare_branch, suffixes=frozenset({".py"}), worktree=True) if layout.is_test_path(p) and p.name != "conftest.py"]
+    if _consolidation(compare_branch):
+        return []
+    base_names: set[str] = set()
+    for path in paths:
+        try:
+            base_source = diffscope.git_output("show", f"{diffscope.merge_base(compare_branch)}:{path.as_posix()}")
+        except RuntimeError:
+            continue
+        for mentioned in _tests(base_source).values():
+            base_names |= mentioned
+    with_source = _source_removed(compare_branch, base_names)
+    findings: list[Diagnostic] = []
+    unknown: list[Diagnostic] = []
+    replaced = _tests_added(compare_branch) > 0
+    for path in paths:
+        try:
+            reported, unnoted = _file_findings(compare_branch, path)
+            findings += reported
+            unknown += unnoted
+        except Exception:  # noqa: BLE001 - a git failure must not decide the verdict
+            findings.append(diagnostic_from_spec(NOT_CHECKED, file_path=path.as_posix(), line=1, message="not checked: cannot read the base version of this test file"))
+    if with_source or replaced:
+        # Код удалили вместе с тестами — нормальное удаление мёртвого кода; в том же коммите добавили другие
+        # тесты — значит это замена, а не пропажа (измерено 27.11.2026: коммит IVAI 87b2b5da удалил 11 тестов
+        # и добавил 5 переименованных — все 3 находки были ложными). В обоих случаях понижаем до info.
+        return [replace(finding, severity=Severity.INFO) if finding.rule == REMOVED_TEST.rule else finding for finding in findings]
+    return findings + unknown

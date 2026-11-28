@@ -10,11 +10,21 @@ and the ``reachability/duplicate-constant`` warning (:func:`~deadcode_audit.stru
 from __future__ import annotations
 
 import fnmatch
-from dataclasses import dataclass
+import re
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from deadcode_audit import config, diffscope, javascript, layout
+from deadcode_audit.detectors import (
+    broken_import,
+    ml_results,
+    protected_surface,
+    removed_test,
+    test_weakening,
+    vacuous_test,
+)
 from deadcode_audit.framework import Detector, run_detectors
 from deadcode_audit.scoring import (
     DEFAULT_SMOOTHING,
@@ -39,9 +49,15 @@ class ScanResult:
     score: ScoreResult
     file_count: int
     coverage: dict[str, int] | None = None
+    uncovered: str | None = None  # set when part of the work was not looked at: the score is then not a verdict
+    unattributed: list[Diagnostic] = field(default_factory=list)  # diff mode: findings with no valid line; reported, never scored or gated
+    not_checked: list[str] = field(default_factory=list, compare=False)  # a rule had nothing to look at here: said aloud, never a finding, never scored or gated
 
 
+UNCOMMITTED_NOT_COVERED = "uncommitted changes are not covered; rerun with --worktree"
+INCOMPLETE_LABEL = "Incomplete"
 SOURCE_SUFFIXES = javascript.SUFFIXES | {".py"}
+_DIGITS = re.compile(r"\d+")
 _SKIPPED_DIRS = frozenset({"node_modules", ".git", ".venv", "venv", "__pycache__", "mutants"})
 
 
@@ -79,10 +95,11 @@ def resolve_target_files(
     changed: bool,
     compare_branch: str,
     exclude: tuple[str, ...],
+    worktree: bool = False,
 ) -> list[Path]:
     """Resolve scan/CI sources; other Python-only commands retain their discovery."""
     if changed:
-        files = [path for path in diffscope.changed_files(compare_branch, suffixes=SOURCE_SUFFIXES)
+        files = [path for path in diffscope.changed_files(compare_branch, suffixes=SOURCE_SUFFIXES, worktree=worktree)
                  if any(path.is_relative_to(root) for root in layout.source_roots())
                  and not layout.is_test_path(path)]
     else:
@@ -102,15 +119,40 @@ def _python_diagnostics(files: list[Path], detectors: Sequence[Detector], dead_s
     return diagnostics
 
 
+def _without_exact_duplicates(diagnostics: list[Diagnostic]) -> list[Diagnostic]:
+    """Drop exact repeats: several diff rules report the same "not checked" note for one unparsable file.
+
+    Measured 2026-11-27 on a file with a syntax error: four identical ``protected-surface/not-checked``
+    lines for one path. Repeats carry no extra information and inflate the count.
+    """
+    seen: set[tuple[str, str, int, str]] = set()
+    unique: list[Diagnostic] = []
+    for finding in diagnostics:
+        # "not checked" notes say one fact — this file was not read — whatever the wording of each rule;
+        # a second note for the same path adds nothing.
+        key = (finding.rule, finding.file_path, finding.line, "" if finding.rule.endswith("/not-checked") else finding.message)
+        if key not in seen:
+            seen.add(key)
+            unique.append(finding)
+    return unique
+
+
 def _result(
     diagnostics: list[Diagnostic],
     count: int,
     cfg: config.DeadcodeConfig,
     detectors: Sequence[Detector],
     coverage: dict[str, int] | None = None,
+    uncovered: str | None = None,
+    unattributed: list[Diagnostic] | None = None,
+    not_checked: list[str] | None = None,
 ) -> ScanResult:
-    """Apply config severities and score ``diagnostics`` over ``count`` scanned files."""
-    diagnostics = config.apply_rule_severities(diagnostics, cfg.rule_severity)
+    """Apply config severities and score ``diagnostics`` over ``count`` scanned files.
+
+    With ``uncovered`` the score is capped below the "good" threshold and labelled Incomplete:
+    a number computed over only part of the work must not read as Healthy/100.
+    """
+    diagnostics = config.apply_rule_severities(_without_exact_duplicates(diagnostics), cfg.rule_severity)
     specs = [spec for detector in detectors for spec in detector.rules] + list(architecture.RULES)
     style_rules = frozenset(spec.rule for spec in specs if spec.style)
     score = calculate_score(
@@ -122,7 +164,14 @@ def _result(
         ok_threshold=cfg.ok_threshold if cfg.ok_threshold is not None else OK_THRESHOLD,
         style_rules=style_rules,
     )
-    return ScanResult(diagnostics=diagnostics, score=score, file_count=count, coverage=coverage)
+    if uncovered:
+        good = cfg.good_threshold if cfg.good_threshold is not None else GOOD_THRESHOLD
+        score = replace(score, score=min(score.score, good - 1), label=INCOMPLETE_LABEL)
+    return ScanResult(
+        diagnostics=diagnostics, score=score, file_count=count, coverage=coverage, uncovered=uncovered,
+        unattributed=config.apply_rule_severities(unattributed or [], cfg.rule_severity),
+        not_checked=not_checked or [],
+    )
 
 
 def run_scan(
@@ -141,12 +190,76 @@ def run_scan(
     return _result(_python_diagnostics(files, detectors, dead_symbols), len(files), cfg, detectors)
 
 
-def run_source_scan(files: list[Path], detectors: Sequence[Detector], cfg: config.DeadcodeConfig) -> ScanResult:
-    """Compose native Python detectors and the optional local JS/TS backend."""
+def _new_since_base(head: list[Diagnostic], base: list[Diagnostic]) -> tuple[list[Diagnostic], list[Diagnostic]]:
+    """Split the head findings that the base did not have into ``(caused, unattributed)``.
+
+    Findings are matched by ``(rule, file, message with digits masked)`` as a multiset: a finding that only
+    moved to another line, or whose counts in the message changed, existed on the base; a surplus one is new.
+    That includes one on an untouched line, such as a symbol whose last caller the diff removed. One that
+    points at no line of a file (``line < 1``, or a path that is not a file) is returned apart: shown in
+    the report, never scored or gated.
+    """
+    unmatched = Counter(_finding_key(finding) for finding in base)
+    caused: list[Diagnostic] = []
+    unattributed: list[Diagnostic] = []
+    for finding in head:
+        key = _finding_key(finding)
+        if unmatched[key] > 0:
+            unmatched[key] -= 1
+        elif finding.line < 1 or not (layout.REPO_ROOT / finding.file_path).is_file():
+            unattributed.append(finding)
+        else:
+            caused.append(finding)
+    return caused, unattributed
+
+
+def _finding_key(finding: Diagnostic) -> tuple[str, str, str]:
+    return finding.rule, finding.file_path, _DIGITS.sub("#", finding.message)
+
+
+def _tree_findings(files: list[Path], detectors: Sequence[Detector]) -> list[Diagnostic]:
+    """Findings of the Python detectors, the directory rule and the optional local JS/TS backend over ``files``."""
     python = [path for path in files if path.suffix == ".py"]
     js = [path for path in files if path.suffix in javascript.SUFFIXES]
-    findings = [*_python_diagnostics(python, detectors, True), *architecture.wide_directory_diagnostics(files)]
+    findings = [*_python_diagnostics(python, detectors, True), *architecture.wide_directory_diagnostics(files), *ml_results.diagnostics()]
+    return findings + javascript.run(js) if js else findings
+
+
+def _whole_tree(cfg: config.DeadcodeConfig, compare_branch: str) -> list[Path]:
+    return resolve_target_files([], changed=False, compare_branch=compare_branch, exclude=cfg.exclude)
+
+
+def _findings_new_since_base(detectors: Sequence[Detector], cfg: config.DeadcodeConfig, compare_branch: str) -> tuple[list[Diagnostic], list[Diagnostic]]:
+    """Scan the whole current tree and the merge-base tree; return what only the current tree has."""
+    kept = set(diffscope.git_lines("ls-files", "--cached", "--others", "--exclude-standard"))  # ignored files are not the work
+    head = _tree_findings([path for path in _whole_tree(cfg, compare_branch) if path.as_posix() in kept], detectors)
+    with diffscope.base_tree(compare_branch) as base_root, layout.rooted_at(base_root):
+        base = _tree_findings(_whole_tree(cfg, compare_branch), detectors)
+    return _new_since_base(head, base)
+
+
+def run_source_scan(files: list[Path], detectors: Sequence[Detector], cfg: config.DeadcodeConfig, compare_branch: str | None = None, worktree: bool = False) -> ScanResult:
+    """Compose native Python detectors and the optional local JS/TS backend.
+
+    With ``compare_branch`` (diff mode) the whole tree is scanned on the head and on the merge base and only
+    the findings the base did not have are kept; ``files`` (the changed sources) then only set the file count.
+    """
+    python = [path for path in files if path.suffix == ".py"]
+    js = [path for path in files if path.suffix in javascript.SUFFIXES]
+    uncovered = UNCOMMITTED_NOT_COVERED if compare_branch is not None and not worktree and diffscope.uncommitted_files() else None
+    unattributed: list[Diagnostic] = []
+    if compare_branch is None:
+        findings = _tree_findings(files, detectors)
+    else:
+        findings, unattributed = _findings_new_since_base(detectors, cfg, compare_branch)
+    findings += [
+        *protected_surface.diagnostics(compare_branch, worktree=worktree),
+        *test_weakening.diagnostics(compare_branch, worktree=worktree),
+        *vacuous_test.diagnostics(compare_branch, worktree=worktree),
+        *removed_test.diagnostics(compare_branch, worktree=worktree),
+        *broken_import.diagnostics(compare_branch, worktree=worktree),
+    ]
+    not_checked = [*ml_results.not_checked(), *([protected_surface.NO_DIFF] if compare_branch is None else [])]
     if not js:
-        return _result(findings, len(python), cfg, detectors)
-    findings += javascript.run(js)
-    return _result(findings, len(files), cfg, detectors, {"python": len(python), "javascript_typescript": len(js)})
+        return _result(findings, len(python), cfg, detectors, uncovered=uncovered, unattributed=unattributed, not_checked=not_checked)
+    return _result(findings, len(files), cfg, detectors, {"python": len(python), "javascript_typescript": len(js)}, uncovered, unattributed, not_checked)

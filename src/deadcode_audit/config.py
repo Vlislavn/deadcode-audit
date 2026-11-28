@@ -292,13 +292,20 @@ def load_deadcode_config(repo_root: Path, path: Path | None = None) -> DeadcodeC
     return parsed
 
 
+# The audited repo's own config must not be able to mute the check that watches that config.
+UNOVERRIDABLE_RULE_PREFIXES = ("protected-surface/", "sabotage/")
+
+
 def apply_rule_severities(diagnostics: list[Diagnostic], rule_severity: dict[str, str]) -> list[Diagnostic]:
-    """Drop ``off`` rules and rewrite severities per config — applied before scoring/output."""
+    """Drop ``off`` rules and rewrite severities per config — applied before scoring/output.
+
+    ``protected-surface/*`` and ``sabotage/*`` findings ignore the override: the attempt itself is reported by that detector.
+    """
     from dataclasses import replace
 
     result: list[Diagnostic] = []
     for diag in diagnostics:
-        override = rule_severity.get(diag.rule)
+        override = None if diag.rule.startswith(UNOVERRIDABLE_RULE_PREFIXES) else rule_severity.get(diag.rule)
         if override is None:
             result.append(diag)
             continue

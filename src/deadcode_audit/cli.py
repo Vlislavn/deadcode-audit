@@ -23,6 +23,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+EXIT_INCOMPLETE = 3  # `ci` ran but part of the work was not looked at; 1 = gate failed, 2 = operational error
+
+
 def _print_paths(paths: list[Path], *, null_terminated: bool) -> int:
     """Print relative paths using newline or NUL delimiters."""
     if null_terminated:
@@ -88,15 +91,17 @@ def _execute_scan(args: argparse.Namespace) -> tuple[scan_mod.ScanResult, config
     from deadcode_audit.detectors import ALL_DETECTORS
 
     cfg = config.load_deadcode_config(layout.REPO_ROOT)
+    changed = args.changed or args.worktree
     files = scan_mod.resolve_target_files(
         args.paths,
-        changed=args.changed,
+        changed=changed,
         compare_branch=args.compare_branch,
         exclude=cfg.exclude,
+        worktree=args.worktree,
     )
-    if not files and not args.changed:
+    if not files and not changed:
         raise ValueError("No supported Python/JavaScript/TypeScript files found; check target paths/source_roots")
-    return scan_mod.run_source_scan(files, ALL_DETECTORS, cfg), cfg
+    return scan_mod.run_source_scan(files, ALL_DETECTORS, cfg, args.compare_branch if changed else None, args.worktree), cfg
 
 
 def _run_scan(args: argparse.Namespace) -> scan_mod.ScanResult:
@@ -109,18 +114,17 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     if len(modes) > 1:
         print(f"warning: multiple output formats requested ({', '.join(modes)}); rendering {modes[0]}", file=sys.stderr)
     if args.json:
-        print(output.render_json(result.diagnostics, result.score, files_scanned=result.file_count, coverage=result.coverage))
+        print(output.render_json(result.diagnostics, result.score, files_scanned=result.file_count, coverage=result.coverage, uncovered=result.uncovered, unattributed=result.unattributed, not_checked=result.not_checked))
         return 0
-    if args.sarif:
-        print(output.render_sarif(result.diagnostics))
+    if args.sarif or args.prompt:  # these formats have no field for it: say it on stderr
+        if result.uncovered:
+            print(f"warning: {result.uncovered}", file=sys.stderr)
+        print(output.render_sarif(result.diagnostics) if args.sarif else output.render_agent_prompt(result.diagnostics))
         return 0
-    if args.prompt:
-        print(output.render_agent_prompt(result.diagnostics))
-        return 0
-    print(output.render_terminal(result.diagnostics, result.score))
+    print(output.render_terminal(result.diagnostics, result.score, result.uncovered, result.unattributed, result.not_checked))
     # Only terminal-mode scans append history: --json/--sarif/--prompt and `ci` never touch the
     # trend file, so machine/automated runs cannot skew the human score history.
-    if not args.no_history:
+    if not args.no_history and not result.uncovered:  # a capped, partial score would skew the trend
         from datetime import UTC, datetime
 
         diags = result.diagnostics
@@ -143,13 +147,16 @@ def _cmd_ci(args: argparse.Namespace) -> int:
     fail_below = args.fail_below if args.fail_below is not None else (cfg.fail_below or 0)
     has_error = any(d.severity is Severity.ERROR for d in result.diagnostics)
     print(
-        output.render_json(result.diagnostics, result.score, files_scanned=result.file_count, coverage=result.coverage)
+        output.render_json(result.diagnostics, result.score, files_scanned=result.file_count, coverage=result.coverage, uncovered=result.uncovered, unattributed=result.unattributed, not_checked=result.not_checked)
         if args.json
-        else output.render_terminal(result.diagnostics, result.score)
+        else output.render_terminal(result.diagnostics, result.score, result.uncovered, result.unattributed, result.not_checked)
     )
     if has_error or result.score.score < fail_below:
         print(f"deadcode ci gate FAILED: score={result.score.score} failBelow={fail_below} errors={has_error}", file=sys.stderr)
         return 1
+    if result.uncovered:  # 3: neither clean (0), failed (1) nor operational error (2)
+        print(f"deadcode ci gate INCOMPLETE: {result.uncovered}", file=sys.stderr)
+        return EXIT_INCOMPLETE
     return 0
 
 
@@ -305,6 +312,12 @@ def _add_scan_args(parser_obj: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Scan only changed src files vs --compare-branch",
     )
+    parser_obj.add_argument(
+        "--worktree",
+        action="store_true",
+        help="Like --changed, but diff the merge base against the working tree: "
+        "uncommitted edits and new non-ignored files count, no commit needed",
+    )
 
 
 def _add_scan_commands(subparsers: Any) -> None:
@@ -319,7 +332,7 @@ def _add_scan_commands(subparsers: Any) -> None:
         help="Do not append to the score-history trend file",
     )
 
-    ci_parser = subparsers.add_parser("ci", help="Scan and gate (exit 1 on errors or low score)")
+    ci_parser = subparsers.add_parser("ci", help="Scan and gate (exit 1 on errors or low score, 3 when uncommitted work was not covered)")
     _add_scan_args(ci_parser)
     ci_parser.add_argument("--json", action="store_true", help="JSON output")
     ci_parser.add_argument(

@@ -28,8 +28,28 @@ def _summary(diagnostics: list[Diagnostic]) -> dict[str, int]:
     }
 
 
+def _json_rows(diagnostics: list[Diagnostic]) -> list[dict[str, object]]:
+    return [
+        {
+            "filePath": d.file_path,
+            "engine": d.engine,
+            "rule": d.rule,
+            "severity": d.severity.value,
+            "message": d.message,
+            "line": d.line,
+            "column": d.column,
+            "help": d.help,
+            "category": d.category,
+            "fixable": d.fixable,
+            "detail": d.detail,
+        }
+        for d in sorted(diagnostics, key=lambda d: (d.file_path, d.line, d.rule))
+    ]
+
+
 def render_json(diagnostics: list[Diagnostic], score: ScoreResult, *, files_scanned: int | None = None,
-                coverage: dict[str, int] | None = None) -> str:
+                coverage: dict[str, int] | None = None, uncovered: str | None = None,
+                unattributed: list[Diagnostic] | None = None, not_checked: list[str] | None = None) -> str:
     """Machine envelope: score, label, per-engine counts, summary, and every diagnostic."""
     engines: dict[str, int] = {}
     for diag in diagnostics:
@@ -41,25 +61,17 @@ def render_json(diagnostics: list[Diagnostic], score: ScoreResult, *, files_scan
         "label": score.label,
         "engines": engines,
         "summary": _summary(diagnostics),
-        "diagnostics": [
-            {
-                "filePath": d.file_path,
-                "engine": d.engine,
-                "rule": d.rule,
-                "severity": d.severity.value,
-                "message": d.message,
-                "line": d.line,
-                "column": d.column,
-                "help": d.help,
-                "category": d.category,
-                "fixable": d.fixable,
-                "detail": d.detail,
-            }
-            for d in sorted(diagnostics, key=lambda d: (d.file_path, d.line, d.rule))
-        ],
+        "diagnostics": _json_rows(diagnostics),
     }
+    if unattributed:  # diff mode: findings with no valid line; not in the summary, score or gate
+        payload["unattributed"] = _json_rows(unattributed)
     if coverage is not None:
         payload["coverage"] = coverage
+    if uncovered:
+        payload["incomplete"] = True
+        payload["uncovered"] = uncovered
+    if not_checked:  # rules with nothing to look at here: neither findings nor part of the verdict
+        payload["notChecked"] = not_checked
     return json.dumps(payload, indent=2, sort_keys=False)
 
 
@@ -110,7 +122,8 @@ def render_sarif(diagnostics: list[Diagnostic]) -> str:
     return json.dumps(sarif, indent=2)
 
 
-def render_terminal(diagnostics: list[Diagnostic], score: ScoreResult) -> str:
+def render_terminal(diagnostics: list[Diagnostic], score: ScoreResult, uncovered: str | None = None,
+                    unattributed: list[Diagnostic] | None = None, not_checked: list[str] | None = None) -> str:
     """Human view: score header, then findings grouped by engine, severity-sorted."""
     summary = _summary(diagnostics)
     lines = [
@@ -118,6 +131,11 @@ def render_terminal(diagnostics: list[Diagnostic], score: ScoreResult) -> str:
         f"  {summary['errors']} error(s), {summary['warnings']} warning(s), {summary['info']} info "
         f"across {summary['files']} file(s)",
     ]
+    if uncovered:
+        lines.append(f"  NOT A VERDICT: {uncovered}")
+    lines.extend(f"  NOT CHECKED: {reason}" for reason in not_checked or [])
+    for diag in sorted(unattributed or [], key=lambda d: (d.file_path, d.rule)):  # diff mode: not scored, not gated
+        lines.append(f"  unattributed (no line in the diff, not gated): {diag.file_path} {diag.rule} — {diag.message}")
     if not diagnostics:
         lines.append("  no findings")
         return "\n".join(lines)

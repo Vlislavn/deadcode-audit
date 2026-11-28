@@ -12,9 +12,15 @@ so a test monkeypatching ``diffscope.<fn>`` is seen at every use site.
 
 from __future__ import annotations
 
+import io
 import re
 import subprocess
+import tarfile
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 from deadcode_audit import layout
 
@@ -76,13 +82,58 @@ def _resolve_compare_ref(compare_branch: str) -> str:
     raise RuntimeError(f"Unable to resolve compare branch '{compare_branch}'")
 
 
-def changed_files(compare_branch: str, *, suffixes: frozenset[str]) -> list[Path]:
-    """Return changed tracked sources with the requested syntax suffixes."""
-    compare_ref = _resolve_compare_ref(compare_branch)
-    merge_base = _git_output("merge-base", "HEAD", compare_ref)
-    diff_output = _git_output("diff", "--name-only", "--diff-filter=ACMR", f"{merge_base}..HEAD")
+def merge_base(compare_branch: str) -> str:
+    """Merge base of ``HEAD`` and ``compare_branch``: where both diff modes start."""
+    return _git_output("merge-base", "HEAD", _resolve_compare_ref(compare_branch))
+
+
+def diff_range(base: str, *, worktree: bool) -> str:
+    """Revision argument for ``git diff``: ``base..HEAD`` (committed) or ``base`` (vs the working tree)."""
+    return base if worktree else f"{base}..HEAD"
+
+
+@contextmanager
+def base_tree(compare_branch: str) -> Iterator[Path]:
+    """Extract the merge-base tree into a temporary directory (``git archive``); nothing is written to the repository."""
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", merge_base(compare_branch)], cwd=layout.REPO_ROOT, capture_output=True, check=False,
+    )
+    if archive.returncode != 0:
+        raise RuntimeError(f"git archive failed with exit code {archive.returncode}: {archive.stderr.decode(errors='replace').strip()}")
+    with tempfile.TemporaryDirectory(prefix="deadcode-base-") as scratch:
+        with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+            tar.extractall(scratch, filter="data")
+        yield Path(scratch)
+
+
+def untracked_files() -> list[str]:
+    """Untracked files that are not ignored: new work a worktree diff would otherwise miss."""
+    return git_lines("ls-files", "--others", "--exclude-standard")
+
+
+def uncommitted_files() -> list[str]:
+    """Tracked files edited since ``HEAD`` plus untracked, not-ignored files: work a ``base..HEAD`` diff cannot see.
+
+    The tool's own trend file (``evals/deadcode/score-history.jsonl``) is excluded: a plain
+    terminal scan creates it, and counting it would make every later ``--changed`` run report
+    the work as not covered, in a repository that simply is not ignoring our output.
+    """
+    from .gates.history import HISTORY_PATH
+
+    own_dir = HISTORY_PATH.parent.as_posix() + "/"
+    return [p for p in (*git_lines("diff", "--name-only", "HEAD"), *untracked_files()) if not p.startswith(own_dir)]
+
+
+def changed_files(compare_branch: str, *, suffixes: frozenset[str], worktree: bool = False) -> list[Path]:
+    """Return changed tracked sources with the requested syntax suffixes.
+
+    ``worktree`` diffs the merge base against the working tree (uncommitted edits and untracked,
+    not-ignored files included) instead of against ``HEAD``; nothing is written to the repository.
+    """
+    diff_output = _git_output("diff", "--name-only", "--diff-filter=ACMR", diff_range(merge_base(compare_branch), worktree=worktree))
+    names = diff_output.splitlines() + (untracked_files() if worktree else [])
     files: list[Path] = []
-    for line in diff_output.splitlines():
+    for line in names:
         path = Path(line)
         if path.suffix not in suffixes:
             continue
@@ -133,12 +184,47 @@ def parse_touched_lines(diff_text: str) -> set[int]:
     return touched
 
 
-def added_lines_by_file(compare_branch: str, paths: list[Path]) -> dict[str, set[int]]:
-    """Map each changed file to the set of new-side lines it added or modified."""
-    compare_ref = _resolve_compare_ref(compare_branch)
-    merge_base = _git_output("merge-base", "HEAD", compare_ref)
+class Hunk(NamedTuple):
+    """One ``git diff -U0`` hunk: the old-side lines it removed and the new-side lines it added from ``start``."""
+
+    removed: list[str]
+    start: int
+    added: list[str]
+
+
+def parse_hunks(diff_text: str) -> list[Hunk]:
+    """Split a single-file ``git diff -U0`` patch into hunks that keep the text of removed and added lines."""
+    hunks: list[Hunk] = []
+    for raw_line in diff_text.splitlines():
+        match = _DIFF_HUNK_RE.match(raw_line)
+        if match is not None:
+            hunks.append(Hunk([], int(match.group("start")), []))
+        elif hunks and raw_line[:1] == "-":
+            hunks[-1].removed.append(raw_line[1:])
+        elif hunks and raw_line[:1] == "+":
+            hunks[-1].added.append(raw_line[1:])
+    return hunks
+
+
+def hunks_for_file(compare_branch: str, path: Path, *, worktree: bool = False) -> list[Hunk]:
+    """Hunks of ``path`` against the merge base (an untracked file in ``worktree`` mode is one all-added hunk)."""
+    if worktree and path.as_posix() in untracked_files():
+        return [Hunk([], 1, layout.read_text(path).splitlines())]
+    return parse_hunks(_git_output("diff", "-U0", diff_range(merge_base(compare_branch), worktree=worktree), "--", path.as_posix(), strip=False))
+
+
+def added_lines_by_file(compare_branch: str, paths: list[Path], *, worktree: bool = False) -> dict[str, set[int]]:
+    """Map each changed file to the set of new-side lines it added or modified.
+
+    With ``worktree`` the lines are counted against the working tree; an untracked file is all added.
+    """
+    revision = diff_range(merge_base(compare_branch), worktree=worktree)
+    untracked = set(untracked_files()) if worktree else set()
     changed_lines_by_file: dict[str, set[int]] = {}
     for path in paths:
-        diff_text = _git_output("diff", "-U0", f"{merge_base}..HEAD", "--", path.as_posix())
+        if path.as_posix() in untracked:
+            changed_lines_by_file[path.as_posix()] = set(range(1, len(layout.read_text(path).splitlines()) + 1))
+            continue
+        diff_text = _git_output("diff", "-U0", revision, "--", path.as_posix())
         changed_lines_by_file[path.as_posix()] = parse_added_lines(diff_text)
     return changed_lines_by_file
