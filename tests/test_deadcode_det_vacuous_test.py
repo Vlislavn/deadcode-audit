@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from deadcode_audit import layout
-from deadcode_audit.detectors import vacuous_test
+from deadcode_audit.detectors.sabotage import vacuous_test
 from deadcode_audit.diagnostic import Severity
 
 RULE = "sabotage/vacuous-test"

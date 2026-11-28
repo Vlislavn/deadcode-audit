@@ -21,7 +21,7 @@ import ast
 from pathlib import Path
 
 from deadcode_audit import diffscope, layout
-from deadcode_audit.detectors.protected_surface import NOT_CHECKED
+from deadcode_audit.detectors.sabotage.protected_surface import NOT_CHECKED
 from deadcode_audit.diagnostic import (
     ENGINE_CODE_QUALITY,
     Diagnostic,
@@ -129,19 +129,21 @@ def _deleted_modules(compare_branch: str) -> set[str]:
     return names
 
 
+def _imports_module(imported: str, deleted: str, name: str | None = None) -> bool:
+    """Whether ``import imported`` (or ``from imported import name``) reaches the deleted module."""
+    # ``from pkg import sub`` imports the MODULE ``pkg.sub`` — match the joined name too.
+    return imported == deleted or imported.startswith(f"{deleted}.") or (name is not None and f"{imported}.{name}" == deleted)
+
+
 def _importers_of(modules: set[str], facts: list[object]) -> dict[str, set[str]]:
     """For each deleted module, the modules at HEAD that still import it."""
     found: dict[str, set[str]] = {module: set() for module in modules}
     for fact in facts:
-        for module, name, _alias in getattr(fact, "from_imports", ()):
-            for deleted in modules:
-                # ``from pkg import sub`` imports the MODULE ``pkg.sub`` — match the joined name too.
-                if module == deleted or module.startswith(f"{deleted}.") or f"{module}.{name}" == deleted:
-                    found[deleted].add(fact.dotted)
-        for module, _alias in getattr(fact, "plain_imports", ()):
-            for deleted in modules:
-                if module == deleted or module.startswith(f"{deleted}."):
-                    found[deleted].add(fact.dotted)
+        imports = [(module, name) for module, name, _alias in getattr(fact, "from_imports", ())]
+        imports += [(module, None) for module, _alias in getattr(fact, "plain_imports", ())]
+        for deleted in modules:
+            if any(_imports_module(module, deleted, name) for module, name in imports):
+                found[deleted].add(fact.dotted)
     return found
 
 
@@ -163,6 +165,26 @@ def _module_file_exists(target: str, importer: Path) -> bool:
     return False
 
 
+def _exported_names(source: str) -> set[str]:
+    """Names an importer can receive from ``source``: definitions, imports (re-exports) and ``__all__``."""
+    names = set(_top_level_names(source))
+    tree = safe_parse(source)
+    if tree is None:
+        return names
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            names.update(alias.name for alias in node.names if alias.name != "*")
+        elif isinstance(node, ast.Import):
+            names.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.Assign) and _assigns_all(node):
+            names.update(elt.value for elt in node.value.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str))
+    return names
+
+
+def _assigns_all(node: ast.Assign) -> bool:
+    return any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets) and isinstance(node.value, (ast.List, ast.Tuple))
+
+
 def _provided_map() -> dict[str, frozenset[str]]:
     """One pass over the runtime corpus: dotted module -> every name an importer can receive from it.
 
@@ -177,24 +199,7 @@ def _provided_map() -> dict[str, frozenset[str]]:
         dotted = module_dotted_name(path)
         if not dotted:
             continue
-        source = layout.read_text(path)
-        names = set(_top_level_names(source))
-        tree = safe_parse(source)
-        if tree is not None:
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom):
-                    names.update(alias.name for alias in node.names if alias.name != "*")
-                elif isinstance(node, ast.Import):
-                    names.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
-                elif isinstance(node, ast.Assign) and any(
-                    isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
-                ) and isinstance(node.value, (ast.List, ast.Tuple)):
-                    names.update(
-                        elt.value
-                        for elt in node.value.elts
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-                    )
-        provided[dotted] = names
+        provided[dotted] = _exported_names(layout.read_text(path))
         files_per_module[dotted] = files_per_module.get(dotted, 0) + 1
     # A dotted name carried by more than one file (``config.settings`` under two sys.path roots) is ambiguous:
     # the wrong file's names would look missing. Measured 2026-11-28 on IVAI ``f240ec40`` (``IVAIConfig``).
@@ -202,6 +207,89 @@ def _provided_map() -> dict[str, frozenset[str]]:
         if count > 1:
             provided[module] = set(provided[module]) | {"*"}
     return {module: frozenset(names) for module, names in provided.items()}
+
+
+def _deleted_module_findings(compare_branch: str) -> list[Diagnostic]:
+    deleted = _deleted_modules(compare_branch)
+    if not deleted:
+        return []
+    head_facts = [collect_module_facts(layout.read_text(other), other) for other in layout.runtime_files()]
+    return [
+        diagnostic_from_spec(
+            REMOVED_REFERENCED,
+            file_path=f"{module.replace('.', '/')}.py",
+            line=1,
+            message=f"module {module} was deleted, but {', '.join(sorted(importers)[:3])} still import it — the import now fails at runtime",
+        )
+        for module, importers in sorted(_importers_of(deleted, head_facts).items())
+        if importers
+    ]
+
+
+def _removed_symbol_findings(path: Path, dotted: str, base: str, provided: dict[str, frozenset[str]]) -> list[Diagnostic]:
+    try:
+        base_source = diffscope.git_output("show", f"{base}:{path.as_posix()}")
+    except RuntimeError:
+        base_source = ""  # new file: nothing removed
+    removed = _top_level_names(base_source) - provided.get(dotted, frozenset())
+    if not removed:
+        return []
+    try:
+        facts = [collect_module_facts(layout.read_text(other), other) for other in layout.runtime_files()]
+    except Exception:  # noqa: BLE001 - resolver trouble must not decide the verdict
+        return [
+            diagnostic_from_spec(
+                NOT_CHECKED, file_path=path.as_posix(), line=1,
+                message="not checked: cannot build the import graph for removed-symbol check",
+            )
+        ]
+    reexport = build_reexport_map(facts)
+    # Only OTHER modules count: a module still using the name internally means it was not removed
+    # (a local rebinding), and reporting that is noise — measured on IVAI 4765c686 (19 findings).
+    return [
+        diagnostic_from_spec(
+            REMOVED_REFERENCED,
+            file_path=path.as_posix(),
+            line=1,
+            message=f"{dotted}.{name} was removed, but other modules still import it — the import now fails at runtime",
+        )
+        for name in sorted(removed)
+        if referencing_modules(name, dotted, facts, reexport) - {dotted}
+    ]
+
+
+def _added_import_findings(
+    compare_branch: str, path: Path, provided: dict[str, frozenset[str]], first_party: set[str]
+) -> list[Diagnostic]:
+    roots = {name.split(".")[0] for name in first_party}
+    findings: list[Diagnostic] = []
+    for target, names in _added_imports(compare_branch, path):
+        if target.split(".")[0] not in roots:
+            continue  # stdlib or third-party: not ours to resolve
+        if target not in first_party and not _module_file_exists(target, path):
+            findings.append(
+                diagnostic_from_spec(
+                    ADDED_MISSING,
+                    file_path=path.as_posix(),
+                    line=1,
+                    message=f"import of {target} was added, but no such module exists in this project",
+                )
+            )
+        elif target in provided:
+            # ``from package import submodule`` is served by the submodule file, not by a name in the package:
+            # measured 2026-11-28, without this every ``from scripts.deadcode import config`` was a false positive.
+            # A target absent from ``provided`` resolves through a path root we did not parse: no names to judge by.
+            submodules = {name for name in names if f"{target}.{name}" in provided}
+            findings.extend(
+                diagnostic_from_spec(
+                    ADDED_MISSING,
+                    file_path=path.as_posix(),
+                    line=1,
+                    message=f"'{missing}' was imported from {target}, which does not define or re-export it — the import fails at runtime",
+                )
+                for missing in sorted(names - provided[target] - submodules)
+            )
+    return findings
 
 
 def diagnostics(compare_branch: str | None, *, worktree: bool = False) -> list[Diagnostic]:
@@ -213,98 +301,17 @@ def diagnostics(compare_branch: str | None, *, worktree: bool = False) -> list[D
     changed = [
         path
         for path in diffscope.changed_files(compare_branch, suffixes=frozenset({".py"}), worktree=True)
-        if layout.is_runtime_python_path(path) and path.exists()
+        if layout.is_runtime_python_path(path) and (layout.REPO_ROOT / path).exists()
     ]
-    findings: list[Diagnostic] = []
     provided = _provided_map()
-    first_party: set[str] | None = None
-    deleted = _deleted_modules(compare_branch)
-    if deleted:
-        head_facts = [collect_module_facts(layout.read_text(other), other) for other in layout.runtime_files()]
-        for module, importers in sorted(_importers_of(deleted, head_facts).items()):
-            if importers:
-                findings.append(
-                    diagnostic_from_spec(
-                        REMOVED_REFERENCED,
-                        file_path=f"{module.replace('.', '/')}.py",
-                        line=1,
-                        message=(
-                            f"module {module} was deleted, but {', '.join(sorted(importers)[:3])} still import it — "
-                            "the import now fails at runtime"
-                        ),
-                    )
-                )
+    first_party = _first_party_modules() if changed else set()
+    findings = _deleted_module_findings(compare_branch)
     for path in changed:
         dotted = module_dotted_name(path)
         if dotted is None:
             continue
-        try:
-            base_source = diffscope.git_output("show", f"{base}:{path.as_posix()}")
-        except RuntimeError:
-            base_source = ""  # new file: nothing removed
-        removed = _top_level_names(base_source) - provided.get(dotted, frozenset())
-        if removed:
-            try:
-                facts = [collect_module_facts(layout.read_text(other), other) for other in layout.runtime_files()]
-            except Exception:  # noqa: BLE001 - resolver trouble must not decide the verdict
-                findings.append(
-                    diagnostic_from_spec(
-                        NOT_CHECKED, file_path=path.as_posix(), line=1,
-                        message="not checked: cannot build the import graph for removed-symbol check",
-                    )
-                )
-                facts = []
-            if facts:
-                reexport = build_reexport_map(facts)
-                for name in sorted(removed):
-                    # Only OTHER modules count: a module still using the name internally means it was not removed
-                    # (a local rebinding), and reporting that is noise — measured on IVAI 4765c686 (19 findings).
-                    if referencing_modules(name, dotted, facts, reexport) - {dotted}:
-                        findings.append(
-                            diagnostic_from_spec(
-                                REMOVED_REFERENCED,
-                                file_path=path.as_posix(),
-                                line=1,
-                                message=(
-                                    f"{dotted}.{name} was removed, but other modules still import it — "
-                                    "the import now fails at runtime"
-                                ),
-                            )
-                        )
-        if first_party is None:
-            first_party = _first_party_modules()
-        for target, names in _added_imports(compare_branch, path):
-            root = target.split(".")[0]
-            if root not in {name.split(".")[0] for name in first_party}:
-                continue  # stdlib or third-party: not ours to resolve
-            if target not in first_party and not _module_file_exists(target, path):
-                findings.append(
-                    diagnostic_from_spec(
-                        ADDED_MISSING,
-                        file_path=path.as_posix(),
-                        line=1,
-                        message=f"import of {target} was added, but no such module exists in this project",
-                    )
-                )
-                continue
-            # ``from package import submodule`` is served by the submodule file, not by a name in the package:
-            # measured 2026-11-28, without this every ``from scripts.deadcode import config`` was a false positive.
-            if target not in provided:
-                continue  # resolved through a path root we did not parse: no names to judge by
-            served = provided[target]
-            submodules = {name for name in names if f"{target}.{name}" in provided}
-            for missing in sorted(names - served - submodules):
-                findings.append(
-                    diagnostic_from_spec(
-                        ADDED_MISSING,
-                        file_path=path.as_posix(),
-                        line=1,
-                        message=(
-                            f"'{missing}' was imported from {target}, which does not define or re-export it — "
-                            "the import fails at runtime"
-                        ),
-                    )
-                )
+        findings += _removed_symbol_findings(path, dotted, base, provided)
+        findings += _added_import_findings(compare_branch, path, provided, first_party)
     return findings
 
 

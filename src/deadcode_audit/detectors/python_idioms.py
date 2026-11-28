@@ -28,6 +28,7 @@ from deadcode_audit.diagnostic import (
     Severity,
     diagnostic_from_spec,
 )
+from deadcode_audit.framework import call_name
 
 if TYPE_CHECKING:
     from deadcode_audit.framework import FileContext
@@ -100,7 +101,7 @@ def _is_bare_name_call(node: ast.expr, name: str) -> bool:
     Requires ``node.func`` to be a plain ``Name`` so that an attribute call such as
     ``obj.range(...)`` or ``np.len(...)`` (a different, possibly meaningful API) is never matched.
     """
-    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+    return call_name(node) == name
 
 
 def _detect_range_len(tree: ast.Module, path_posix: str) -> list[Diagnostic]:
@@ -171,41 +172,40 @@ def _detect_chained_get(tree: ast.Module, path_posix: str) -> list[Diagnostic]:
     findings: list[Diagnostic] = []
     reported_chain: set[int] = set()  # ids of inner get-calls already covered by an emitted finding
     for node in ast.walk(tree):  # BFS: outer calls are visited before the calls nested in them
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+        found = _get_on_get(node)
+        # An outer get of this same chain may already have reported the crash risk. Fire ONLY when the
+        # intermediate get has no default: a miss yields None and the outer `None.get(...)` raises
+        # AttributeError; an explicit default (incl. `{}`) is a deliberate, crash-safe defensive chain.
+        if found is None or id(node) in reported_chain or found[1] is not None:
             continue
-        outer_is_get, _ = _get_call_default(node)
-        if not outer_is_get:
-            continue
-        # node.func is an Attribute named "get"; its value is the receiver.
-        receiver = node.func.value
-        if not isinstance(receiver, ast.Call):
-            continue
-        inner_is_get, inner_default = _get_call_default(receiver)
-        if not inner_is_get:
-            continue
-        if id(node) in reported_chain:
-            continue  # an outer get of this same chain already reported the crash risk
-        # Fire ONLY when the intermediate get has no default: a miss yields None and the outer
-        # `None.get(...)` raises AttributeError. An explicit default (incl. `{}`) is a deliberate,
-        # crash-safe defensive chain and is intentionally spared.
-        if inner_default is None:
-            findings.append(
-                diagnostic_from_spec(
-                    CHAINED_GET_SPEC,
-                    file_path=path_posix,
-                    line=node.lineno,
-                    message="chained `.get(...).get(...)` with no intermediate default risks AttributeError on a miss",
-                )
+        findings.append(
+            diagnostic_from_spec(
+                CHAINED_GET_SPEC,
+                file_path=path_posix,
+                line=node.lineno,
+                message="chained `.get(...).get(...)` with no intermediate default risks AttributeError on a miss",
             )
-            # Mark every get-call below this one so longer chains do not re-report the same crash.
-            chain: ast.expr = receiver
-            while isinstance(chain, ast.Call):
-                reported_chain.add(id(chain))
-                nested = chain.func.value if isinstance(chain.func, ast.Attribute) else None
-                if not isinstance(nested, ast.Call):
-                    break
-                chain = nested
+        )
+        _mark_chain(found[0], reported_chain)  # longer chains must not re-report the same crash
     return findings
+
+
+def _get_on_get(node: ast.AST) -> tuple[ast.Call, ast.expr | None] | None:
+    """For ``<recv>.get(...)`` whose receiver is itself a ``.get`` call: ``(receiver, receiver's default)``."""
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)) or not _get_call_default(node)[0]:
+        return None
+    receiver = node.func.value
+    if not isinstance(receiver, ast.Call):
+        return None
+    inner_is_get, inner_default = _get_call_default(receiver)
+    return (receiver, inner_default) if inner_is_get else None
+
+
+def _mark_chain(chain: ast.expr | None, reported: set[int]) -> None:
+    """Record every get-call at and below ``chain`` as covered."""
+    while isinstance(chain, ast.Call):
+        reported.add(id(chain))
+        chain = chain.func.value if isinstance(chain.func, ast.Attribute) else None
 
 
 def _iter_if_chain(node: ast.If) -> list[ast.If]:

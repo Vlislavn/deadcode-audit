@@ -197,6 +197,31 @@ def collect_functions(source: str, path: Path) -> list[FuncRecord]:
     return records
 
 
+def _best_match(
+    target: FuncRecord, corpus: list[FuncRecord], *, threshold: float, min_tokens: int, semantic_threshold: float
+) -> tuple[float, FuncRecord] | None:
+    """The single best distinct structural-and-semantic match of ``target`` in ``corpus``, if any."""
+    best: tuple[float, FuncRecord] | None = None
+    for other in corpus:
+        if other is target or other.language != target.language or len(other.tokens) < min_tokens:
+            continue
+        if (other.file_path, other.line, other.column, other.symbol) == (target.file_path, target.line, target.column, target.symbol):
+            continue
+        # length pre-filter using the SOUND upper bound on SequenceMatcher.ratio():
+        # ratio <= 2*min_len/(len_a+len_b). Skipping below this can never drop a pair that
+        # would have scored >= threshold (the old ``shorter/longer < threshold`` was too
+        # aggressive and dropped Type-3 clones with a few extra statements).
+        shorter, longer = sorted((len(target.tokens), len(other.tokens)))
+        if shorter + longer and (2 * shorter) / (shorter + longer) < threshold:
+            continue
+        if jaccard(target.semantic, other.semantic) < semantic_threshold:
+            continue
+        score = clone_similarity(list(target.tokens), list(other.tokens))
+        if score >= threshold and (best is None or score > best[0]):
+            best = (score, other)
+    return best
+
+
 def find_near_duplicate_functions(
     targets: list[FuncRecord],
     corpus: list[FuncRecord],
@@ -217,34 +242,12 @@ def find_near_duplicate_functions(
     for target in targets:
         if len(target.tokens) < min_tokens:
             continue
-        best: tuple[float, FuncRecord] | None = None
-        for other in corpus:
-            if other is target or other.language != target.language or len(other.tokens) < min_tokens:
-                continue
-            if (other.file_path, other.line, other.column, other.symbol) == (target.file_path, target.line, target.column, target.symbol):
-                continue
-            # length pre-filter using the SOUND upper bound on SequenceMatcher.ratio():
-            # ratio <= 2*min_len/(len_a+len_b). Skipping below this can never drop a pair that
-            # would have scored >= threshold (the old ``shorter/longer < threshold`` was too
-            # aggressive and dropped Type-3 clones with a few extra statements).
-            shorter, longer = sorted((len(target.tokens), len(other.tokens)))
-            if shorter + longer and (2 * shorter) / (shorter + longer) < threshold:
-                continue
-            if jaccard(target.semantic, other.semantic) < semantic_threshold:
-                continue
-            score = clone_similarity(list(target.tokens), list(other.tokens))
-            if score >= threshold and (best is None or score > best[0]):
-                best = (score, other)
+        best = _best_match(target, corpus, threshold=threshold, min_tokens=min_tokens, semantic_threshold=semantic_threshold)
         if best is not None:
             findings.append(
                 CloneFinding(
-                    target.file_path,
-                    target.line,
-                    target.symbol,
-                    best[1].file_path,
-                    best[1].line,
-                    best[1].symbol,
-                    round(best[0], 3),
+                    target.file_path, target.line, target.symbol,
+                    best[1].file_path, best[1].line, best[1].symbol, round(best[0], 3),
                 )
             )
     return findings

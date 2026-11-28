@@ -28,17 +28,18 @@ from deadcode_audit.diagnostic import (
     Severity,
     diagnostic_from_spec,
 )
+from deadcode_audit.framework import string_constant
 
 if TYPE_CHECKING:
     from deadcode_audit.framework import FileContext
 
 # --- Tunable thresholds (module-level constants, never inline magic literals) ---
 
-FUNCTION_MAX_LINES = 80  # logical body lines (excl. signature/docstring/blank/comment-only)
+FUNCTION_MAX_LINES = 40  # logical body lines (excl. signature/docstring/blank/comment-only)
 FILE_MAX_LINES = (
     500  # total physical lines — aligned to the source monorepo's own file-size gate (scripts/check_file_size.py, 500 SLOC)
 )
-MAX_NESTING = 5  # control-flow nesting depth (if/for/while/with/try bodies)
+MAX_NESTING = 4  # control-flow nesting depth (if/for/while/with/try bodies)
 MAX_PARAMS = 6  # required parameters (excl. self/cls, *args/**kwargs, bare * and /, and defaulted params)
 
 # Statement node types whose *body* (and handlers/orelse/finalbody) introduce a new nesting level.
@@ -274,32 +275,36 @@ def _own_calls(func: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.Call]:
     return sorted(calls, key=lambda c: (c.lineno, c.col_offset))
 
 
-def _str_const(node: ast.expr | None) -> str:
-    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
+def _writes_mode(mode: ast.expr | None) -> bool:
+    return bool(_WRITE_MODE_CHARS & set(string_constant(mode) or ""))
+
+
+def _name_effect(call: ast.Call, name: str) -> str | None:
+    if name == "open":
+        kw_mode = next((k.value for k in call.keywords if k.arg == "mode"), None)
+        return "open(..., write mode)" if _writes_mode(call.args[1] if len(call.args) > 1 else kw_mode) else None
+    return f"{name}()" if _WRITE_CALL_NAME.match(name) else None
+
+
+def _attribute_effect(call: ast.Call, f: ast.Attribute) -> str | None:
+    holder = f.value
+    receiver = holder.id if isinstance(holder, ast.Name) else holder.attr if isinstance(holder, ast.Attribute) else ""
+    first = call.args[0] if call.args else None
+    if f.attr in ("execute", "executemany"):
+        return f".{f.attr}(write SQL)" if first is not None and _WRITE_SQL.match(string_constant(first) or "") else None
+    if f.attr == "open":  # Path.open(mode)
+        return ".open(write mode)" if first is not None and _writes_mode(first) else None
+    if f.attr in _HTTP_VERBS:
+        return f"{receiver}.{f.attr}()" if receiver.lower() in _HTTP_RECEIVERS else None
+    return f".{f.attr}()" if f.attr in _WRITE_ATTRS or _WRITE_CALL_NAME.match(f.attr) else None
 
 
 def _write_effect(call: ast.Call) -> str | None:
     """Name the write effect ``call`` performs, or None (anything ambiguous is not an effect)."""
     f = call.func
     if isinstance(f, ast.Name):
-        if f.id == "open":
-            kw_mode = next((k.value for k in call.keywords if k.arg == "mode"), None)
-            mode = call.args[1] if len(call.args) > 1 else kw_mode
-            return "open(..., write mode)" if _WRITE_MODE_CHARS & set(_str_const(mode)) else None
-        return f"{f.id}()" if _WRITE_CALL_NAME.match(f.id) else None
-    if not isinstance(f, ast.Attribute):
-        return None
-    holder = f.value
-    receiver = holder.id if isinstance(holder, ast.Name) else holder.attr if isinstance(holder, ast.Attribute) else ""
-    if f.attr in ("execute", "executemany"):
-        return f".{f.attr}(write SQL)" if call.args and _WRITE_SQL.match(_str_const(call.args[0])) else None
-    if f.attr == "open":  # Path.open(mode)
-        return ".open(write mode)" if call.args and _WRITE_MODE_CHARS & set(_str_const(call.args[0])) else None
-    if f.attr in _HTTP_VERBS:
-        return f"{receiver}.{f.attr}()" if receiver.lower() in _HTTP_RECEIVERS else None
-    if f.attr in _WRITE_ATTRS or _WRITE_CALL_NAME.match(f.attr):
-        return f".{f.attr}()"
-    return None
+        return _name_effect(call, f.id)
+    return _attribute_effect(call, f) if isinstance(f, ast.Attribute) else None
 
 
 def _delegated_write(call: ast.Call) -> str | None:
@@ -348,6 +353,17 @@ def _is_elif(outer: ast.If) -> ast.If | None:
     return None
 
 
+def _if_chain_bodies(node: ast.If) -> list[list[ast.stmt]]:
+    """Every branch body of an ``if/elif/else`` chain (the trailing ``else`` last; empty suites are filtered by the caller)."""
+    bodies = [node.body]
+    chained = _is_elif(node)
+    while chained is not None:
+        bodies.append(chained.body)
+        node, chained = chained, _is_elif(chained)
+    bodies.append(node.orelse)
+    return bodies
+
+
 def _nesting_bodies(stmt: ast.stmt) -> list[list[ast.stmt]]:
     """Return every nested suite of a control-flow statement that genuinely adds one level.
 
@@ -358,18 +374,7 @@ def _nesting_bodies(stmt: ast.stmt) -> list[list[ast.stmt]]:
     every case-arm body.
     """
     if isinstance(stmt, ast.If):
-        bodies: list[list[ast.stmt]] = []
-        node: ast.If | None = stmt
-        while node is not None:
-            bodies.append(node.body)
-            chained = _is_elif(node)
-            if chained is None:  # tail of the chain: orelse (if any) is a real else block
-                if node.orelse:
-                    bodies.append(node.orelse)
-                node = None
-            else:
-                node = chained
-        return [b for b in bodies if b]
+        return [b for b in _if_chain_bodies(stmt) if b]
     bodies = []
     for attr in ("body", "orelse", "finalbody"):
         suite = getattr(stmt, attr, None)
@@ -394,18 +399,15 @@ def _deepest_nesting(body: list[ast.stmt], depth: int) -> tuple[int, ast.stmt | 
     :func:`_nesting_bodies`). A nested ``def``/``class`` resets to its own scope (measured
     independently when :func:`detect` walks to it).
     """
-    best_depth = depth
-    best_node: ast.stmt | None = None
+    best: tuple[int, ast.stmt | None] = (depth, None)
     for stmt in body:
-        if isinstance(stmt, (*_FUNC_TYPES, ast.ClassDef)):
-            continue  # nested scopes are analysed independently, not as deeper nesting here
-        if isinstance(stmt, _NESTING_STMTS):
-            for child_body in _nesting_bodies(stmt):
-                child_depth, child_node = _deepest_nesting(child_body, depth + 1)
-                candidate_node = child_node if child_node is not None else stmt
-                if child_depth > best_depth:
-                    best_depth, best_node = child_depth, candidate_node
-    return best_depth, best_node
+        if not isinstance(stmt, _NESTING_STMTS):
+            continue  # a nested def/class is analysed independently, not as deeper nesting here
+        for child_body in _nesting_bodies(stmt):
+            child_depth, child_node = _deepest_nesting(child_body, depth + 1)
+            if child_depth > best[0]:
+                best = (child_depth, child_node if child_node is not None else stmt)
+    return best
 
 
 def _check_deep_nesting(func: ast.FunctionDef | ast.AsyncFunctionDef, ctx: FileContext) -> Diagnostic | None:

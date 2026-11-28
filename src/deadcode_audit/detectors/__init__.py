@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from . import (
-    broken_import,
+    cognitive,
     comments,
     complexity,
     control_flow,
@@ -18,12 +18,15 @@ from . import (
     hardcoded,
     ml_results,
     naming,
-    protected_surface,
     python_idioms,
-    removed_test,
     security,
-    test_weakening,
     thin_wrapper,
+)
+from .sabotage import (
+    broken_import,
+    protected_surface,
+    removed_test,
+    test_weakening,
     vacuous_test,
 )
 
@@ -40,6 +43,7 @@ ALL_DETECTORS: tuple[Detector, ...] = (
     hardcoded,
     python_idioms,
     complexity,
+    cognitive,
     security,
     protected_surface,
     test_weakening,

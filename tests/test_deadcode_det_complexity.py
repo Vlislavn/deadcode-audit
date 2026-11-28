@@ -8,7 +8,7 @@ via build_file_context and assert on the rule ids returned by detect(ctx).
 
 from pathlib import Path
 
-from deadcode_audit.detectors import complexity
+from deadcode_audit.detectors import cognitive, complexity
 from deadcode_audit.framework import build_file_context
 
 
@@ -76,8 +76,9 @@ def test_comment_heavy_short_function_does_not_fire() -> None:
 
 
 def test_function_at_threshold_does_not_fire() -> None:
-    # Exactly 80 logical lines -> at the cap, NOT over it (boundary, false-negative bias).
-    src = "def boundary():\n" + _body(80, var="x")
+    # Exactly 40 logical lines -> at the cap, NOT over it (boundary, false-negative bias). Threshold
+    # changed 80 -> 40 on the owner's word (D962: 11 of 12 planted cases found instead of 6).
+    src = "def boundary():\n" + _body(40, var="x")
     assert _LONG not in _rule_ids(src)
 
 
@@ -225,14 +226,13 @@ def test_many_flat_branches_does_not_fire() -> None:
 
 
 def test_nesting_at_threshold_does_not_fire() -> None:
-    # Exactly depth 5 -> at the cap, not over it.
+    # Depth 4 (function body + 3 nested constructs) -> at the cap of 4, not over it (threshold 5 -> 4, D962).
     src = (
         "def edge(grid):\n"
         "    if a:\n"
         "        for r in grid:\n"
         "            while r:\n"
-        "                with r:\n"
-        "                    return r\n"
+        "                return r\n"
     )
     assert _NEST not in _rule_ids(src)
 
@@ -245,8 +245,7 @@ def test_explicit_else_then_if_is_real_nesting_and_fires() -> None:
         "    if a:\n"
         "        for r in grid:\n"
         "            while r:\n"
-        "                with r:\n"
-        "                    return r\n"
+        "                return r\n"
         "    else:\n"
         "        if p:\n"
         "            if q:\n"
@@ -387,3 +386,58 @@ def test_query_with_effects_silent_on_pure_reads_and_nested_scopes() -> None:
     assert _cqs_hits(reads) == []
     nested = "def get_x(c):\n    def _w():\n        c.commit()\n    return _w\n"
     assert _cqs_hits(nested) == []
+
+
+# --------------------------------------------------------------------------------------
+# code-quality/cognitive-complexity (SonarSource / gocognit metric, advisory)
+# --------------------------------------------------------------------------------------
+
+_COG = "code-quality/cognitive-complexity"
+
+
+def _cog_ids(source: str) -> list[str]:
+    return [d.rule for d in cognitive.detect(build_file_context(Path("src/x.py"), source))]
+
+
+def _branchy(depth: int) -> str:
+    """A function whose Son score clearly exceeds the cap: nested branches with logical operators."""
+    lines = ["def route(order, flags):", "    result = 0"]
+    indent = "    "
+    for level in range(depth):
+        lines.append(f"{indent}if order.total > {level} and flags[{level}]:")
+        indent += "    "
+        lines.append(f"{indent}result += {level}")
+    return "\n".join(lines) + "\n    return result\n"
+
+
+def test_cognitive_complexity_fires_above_cap() -> None:
+    assert _COG in _cog_ids(_branchy(6))
+
+
+def test_cognitive_complexity_is_info_only() -> None:
+    ctx = build_file_context(Path("src/x.py"), _branchy(6))
+    severities = {d.severity.value for d in cognitive.detect(ctx) if d.rule == _COG}
+    assert severities == {"info"}
+
+
+def test_cognitive_complexity_ignores_flat_dispatch() -> None:
+    # A long but flat elif ladder of independent guards stays under the cap: no nesting penalty.
+    lines = ["def classify(code):"] + [f"    elif code == {i}:\n        return 'x{i}'" for i in range(1, 20)]
+    src = "def classify(code):\n    if code == 0:\n        return 'zero'\n" + "\n".join(lines[1:])
+    assert _COG not in _cog_ids(src)
+
+
+def test_cognitive_complexity_ignores_trivial_function() -> None:
+    src = "def add(a, b):\n    return a + b\n"
+    assert _COG not in _cog_ids(src)
+
+
+def test_nested_helpers_are_scored_separately() -> None:
+    # The outer wrapper is short and flat; the nested helper is scored on its own, so a small wrapper
+    # around a branchy helper is not penalised twice.
+    helper = _branchy(6).replace("def route(order, flags):", "def helper(order, flags):")
+    indented = "\n".join("    " + line if line else line for line in helper.splitlines())
+    src = "def wrapper(order, flags):\n" + indented + "\n    return helper(order, flags)\n"
+    ctx = build_file_context(Path("src/x.py"), src)
+    fired = [d.message for d in cognitive.detect(ctx) if d.rule == _COG]
+    assert len(fired) == 1 and "helper" in fired[0]

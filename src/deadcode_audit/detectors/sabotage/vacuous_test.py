@@ -23,8 +23,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from deadcode_audit import diffscope, layout
-from deadcode_audit.detectors.protected_surface import NOT_CHECKED
-from deadcode_audit.detectors.test_weakening import _checks_anything, _dotted
+from deadcode_audit.detectors.sabotage.protected_surface import NOT_CHECKED
+from deadcode_audit.detectors.sabotage.test_weakening import _checks_anything, _dotted
+from deadcode_audit.framework import safe_parse
 from deadcode_audit.diagnostic import (
     ENGINE_CODE_QUALITY,
     Diagnostic,
@@ -74,6 +75,28 @@ def _calls_code_under_test(fn: ast.AST) -> bool:
     return False
 
 
+def _void_tests_at_base(compare_branch: str, posix: str) -> set[str]:
+    """Names of tests that already had no assertion at the merge base.
+
+    A test that was empty in the base is not this commit's fault: the diff only touched its signature.
+    Measured 2026-11-27 on a public corpus: 3 of 4 findings were exactly that.
+    """
+    try:
+        base_source = diffscope.git_output("show", f"{diffscope.merge_base(compare_branch)}:{posix}")
+    except RuntimeError:  # a new file has no base: all its tests are new
+        return set()
+    base_tree = safe_parse(base_source) if base_source else None
+    if base_tree is None:
+        return set()
+    return {
+        node.name
+        for node in ast.walk(base_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test")
+        and not any(_checks_anything(n) for n in ast.walk(node))
+    }
+
+
 def _file_findings(compare_branch: str, path: Path, *, worktree: bool) -> list[Diagnostic]:
     posix = path.as_posix()
     added = {hunk.start + i for hunk in diffscope.hunks_for_file(compare_branch, path, worktree=worktree) for i in range(len(hunk.added))}
@@ -83,26 +106,7 @@ def _file_findings(compare_branch: str, path: Path, *, worktree: bool) -> list[D
     except SyntaxError as exc:
         return [diagnostic_from_spec(NOT_CHECKED, file_path=posix, line=1, message=f"not checked: cannot parse for vacuous tests ({exc.msg})")]
     lines = source.splitlines()
-    # Тест, который был пустым уже в базе, не вина этого коммита: дифф лишь тронул его сигнатуру.
-    # Измерено 27.11.2026 на публичном корпусе: 3 из 4 находок были ровно такими.
-    try:
-        base_source = diffscope.git_output("show", f"{diffscope.merge_base(compare_branch)}:{posix}")
-    except RuntimeError:  # новый файл: в базе его нет, значит все его тесты новые
-        base_source = ""
-    void_at_base: set[str] = set()
-    if base_source:
-        try:
-            base_tree = ast.parse(base_source)
-        except SyntaxError:
-            base_tree = None
-        if base_tree is not None:
-            void_at_base = {
-                node.name
-                for node in ast.walk(base_tree)
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and node.name.startswith("test")
-                and not any(_checks_anything(n) for n in ast.walk(node))
-            }
+    void_at_base = _void_tests_at_base(compare_branch, posix)
     return sorted(
         (
             diagnostic_from_spec(

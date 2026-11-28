@@ -75,8 +75,8 @@ def render_json(diagnostics: list[Diagnostic], score: ScoreResult, *, files_scan
     return json.dumps(payload, indent=2, sort_keys=False)
 
 
-def render_sarif(diagnostics: list[Diagnostic]) -> str:
-    """SARIF 2.1.0 with a de-duplicated rule descriptor table referenced by ``ruleIndex``."""
+def _sarif_rules(diagnostics: list[Diagnostic]) -> tuple[list[dict[str, object]], dict[str, int]]:
+    """De-duplicated SARIF rule descriptors and the ``rule id -> index`` map."""
     rule_index: dict[str, int] = {}
     rules: list[dict[str, object]] = []
     for diag in diagnostics:
@@ -92,6 +92,12 @@ def render_sarif(diagnostics: list[Diagnostic]) -> str:
             if diag.help:  # remediation guidance; helpUri is omitted (no stable docs URL exists)
                 descriptor["help"] = {"text": diag.help}
             rules.append(descriptor)
+    return rules, rule_index
+
+
+def render_sarif(diagnostics: list[Diagnostic]) -> str:
+    """SARIF 2.1.0 with a de-duplicated rule descriptor table referenced by ``ruleIndex``."""
+    rules, rule_index = _sarif_rules(diagnostics)
     results = [
         {
             "ruleId": diag.rule,

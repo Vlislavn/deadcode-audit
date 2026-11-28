@@ -7,7 +7,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from coverage import Coverage, CoverageData
-
 from fixtures.native_process import native_child_environment
 
 

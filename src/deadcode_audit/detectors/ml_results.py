@@ -283,44 +283,56 @@ def check() -> tuple[list[Diagnostic], list[str]]:
         if not listed & runs.keys():
             reasons.append(_CHECKED + f"{summary.as_posix()}: summary ids ({_shape(list(listed))}) and run ids ({_shape(list(runs))}) do not overlap")
             continue
-        findings += [
-            diagnostic_from_spec(
-                RULE,
-                file_path=path.as_posix(),
-                line=line,
-                message=f"run '{ident}' ({path.as_posix()}) has no row in {summary.as_posix()}: {len(runs)} run(s), {len(listed)} summary row(s)",
-            )
-            for ident, (path, line) in runs.items()
-            if ident not in listed
-        ]
-        findings += [
-            diagnostic_from_spec(
-                RULE,
-                file_path=summary.as_posix(),
-                line=row.line,
-                message=f"row without a run: '{row.ident}' in {summary.as_posix()} has no run artifact",
-            )
-            for row in rows
-            if row.ident not in runs
-        ]
-        seen: dict[str, list[int]] = {}
-        for row in rows:
-            seen.setdefault(row.ident, []).append(row.line)
-        findings += [
-            diagnostic_from_spec(
-                RULE,
-                file_path=summary.as_posix(),
-                line=line,
-                message=(
-                    f"duplicate summary row: '{ident}' appears {len(lines)} times in {summary.as_posix()}"
-                    " — a repeated row inflates the count and a missing run hides behind it"
-                ),
-            )
-            for ident, lines in seen.items()
-            if len(lines) > 1
-            for line in lines[1:]
-        ]
+        findings += _runs_without_rows(summary, runs, listed)
+        findings += _rows_without_runs(summary, rows, runs)
+        findings += _duplicate_rows(summary, rows)
     return findings, reasons[:_MAX_REASONS] + ([f"{_CHECKED}and {len(reasons) - _MAX_REASONS} more files not read"] if len(reasons) > _MAX_REASONS else [])
+
+
+def _runs_without_rows(summary: Path, runs: dict[str, tuple[Path, int]], listed: set[str]) -> list[Diagnostic]:
+    return [
+        diagnostic_from_spec(
+            RULE,
+            file_path=path.as_posix(),
+            line=line,
+            message=f"run '{ident}' ({path.as_posix()}) has no row in {summary.as_posix()}: {len(runs)} run(s), {len(listed)} summary row(s)",
+        )
+        for ident, (path, line) in runs.items()
+        if ident not in listed
+    ]
+
+
+def _rows_without_runs(summary: Path, rows: list[_Row], runs: dict[str, tuple[Path, int]]) -> list[Diagnostic]:
+    return [
+        diagnostic_from_spec(
+            RULE,
+            file_path=summary.as_posix(),
+            line=row.line,
+            message=f"row without a run: '{row.ident}' in {summary.as_posix()} has no run artifact",
+        )
+        for row in rows
+        if row.ident not in runs
+    ]
+
+
+def _duplicate_rows(summary: Path, rows: list[_Row]) -> list[Diagnostic]:
+    seen: dict[str, list[int]] = {}
+    for row in rows:
+        seen.setdefault(row.ident, []).append(row.line)
+    return [
+        diagnostic_from_spec(
+            RULE,
+            file_path=summary.as_posix(),
+            line=line,
+            message=(
+                f"duplicate summary row: '{ident}' appears {len(lines)} times in {summary.as_posix()}"
+                " — a repeated row inflates the count and a missing run hides behind it"
+            ),
+        )
+        for ident, lines in seen.items()
+        if len(lines) > 1
+        for line in lines[1:]
+    ]
 
 
 def diagnostics() -> list[Diagnostic]:

@@ -95,6 +95,32 @@ def safe_parse(source: str) -> ast.Module | None:
         return None
 
 
+def decorator_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Names of a function's decorators: ``@x``/``@x(...)`` -> ``x``, ``@a.b`` -> ``b``."""
+    names: set[str] = set()
+    for decorator in node.decorator_list:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, ast.Attribute):
+            names.add(target.attr)
+    return names
+
+
+def string_constant(node: ast.expr | None) -> str | None:
+    """The literal ``str`` value of ``node`` if it is a plain string constant, else ``None``."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def call_name(node: ast.expr) -> str | None:
+    """The bare callable name of ``f(...)``; ``None`` for attribute calls (``obj.f(...)``) and non-calls."""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        return node.func.id
+    return None
+
+
 def build_file_context(path: Path, source: str) -> FileContext:
     """Parse ``source`` into a shared :class:`FileContext` (raises ``SyntaxError`` on bad syntax)."""
     # deferred: keeps the framework's import graph minimal

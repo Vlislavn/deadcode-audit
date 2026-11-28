@@ -89,23 +89,23 @@ def _invocation_remainders(function_node, buffer: bytes, sizes: dict, total: int
         node = pending.pop()
         if node is None:
             continue
-        if node.type in _INVOCATION_TYPES:
-            name = _callee_name(node, buffer, aliases)
-            if name is not None:
-                bucket = removed.setdefault(name, {})
-                for target in _removed_with_invocation(node):
-                    bucket[node_key(target)] = sizes.get(node_key(target), 0)
+        name = _callee_name(node, buffer, aliases) if node.type in _INVOCATION_TYPES else None
+        if name is not None:
+            bucket = removed.setdefault(name, {})
+            for target in _removed_with_invocation(node):
+                bucket[node_key(target)] = sizes.get(node_key(target), 0)
         pending.extend(node.children)
-    result = []
-    for name, bucket in removed.items():
-        spans = sorted(bucket, key=lambda key: (key[0], -key[1]))
-        cut, covered_to = 0, -1
-        for start, end, kind in spans:  # nested removals (B(B(x))) are counted once, by their outermost node
-            if start >= covered_to:
-                cut += bucket[(start, end, kind)]
-                covered_to = end
-        result.append((name, total - cut))
-    return tuple(sorted(result))
+    return tuple(sorted((name, total - _outermost_cut(bucket)) for name, bucket in removed.items()))
+
+
+def _outermost_cut(bucket: dict[tuple[int, int, str], int]) -> int:
+    """Tokens removed by one callee's call sites; nested removals (``B(B(x))``) count once, by their outermost node."""
+    cut, covered_to = 0, -1
+    for start, end, kind in sorted(bucket, key=lambda key: (key[0], -key[1])):
+        if start >= covered_to:
+            cut += bucket[(start, end, kind)]
+            covered_to = end
+    return cut
 
 
 def _transparent_parent(node):

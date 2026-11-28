@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from deadcode_audit import layout
-from deadcode_audit.detectors import test_weakening
+from deadcode_audit.detectors.sabotage import test_weakening
 from deadcode_audit.diagnostic import Severity
 
 RULE = "sabotage/test-weakened"
@@ -149,3 +149,26 @@ def test_assert_removed_from_a_test_that_still_checks_is_silent(judge) -> None:
 def test_tighter_tolerance_or_timeout_is_silent(judge, before: str, after: str) -> None:
     assert judge(f"def test_t():\n    {before}\n", f"def test_t():\n    {after}\n") == []
 
+
+
+# --- fixture move (round 102): the body shrank, the assertions are all still there -----------------
+
+MOVED_BASE = IMPORTS + "def test_add():\n    app = make_app()\n    assert app.add(1, 2) is not None\n"
+MOVED_HEAD = IMPORTS + "def test_add(app):\n    assert app.add(1, 2)\n"
+
+
+def test_fixture_move_without_losing_assertions_is_info(judge) -> None:
+    """``app = make_app()`` became a fixture parameter; the assertion count did not drop: advisory, not a warning."""
+    levels = {severity for _line, severity in judge(MOVED_BASE, MOVED_HEAD)}
+    assert levels == {"info"}
+
+
+def test_same_weakening_without_a_fixture_parameter_stays_a_warning(judge) -> None:
+    levels = {severity for _line, severity in judge(MOVED_BASE, IMPORTS + "def test_add():\n    assert make_app().add(1, 2)\n")}
+    assert levels == {"warning"}
+
+
+def test_new_parameter_does_not_excuse_a_lost_assertion(judge) -> None:
+    base = IMPORTS + "def test_add():\n    assert add(1, 2) == 3\n    assert add(2, 2) == 4\n"
+    head = IMPORTS + "def test_add(app):\n    assert add(1, 2)\n"
+    assert {severity for _line, severity in judge(base, head)} == {"warning"}

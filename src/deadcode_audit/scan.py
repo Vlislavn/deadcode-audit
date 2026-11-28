@@ -17,9 +17,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from deadcode_audit import config, diffscope, javascript, layout
-from deadcode_audit.detectors import (
+from deadcode_audit.detectors import ml_results
+from deadcode_audit.detectors.sabotage import (
     broken_import,
-    ml_results,
     protected_surface,
     removed_test,
     test_weakening,
@@ -252,13 +252,22 @@ def run_source_scan(files: list[Path], detectors: Sequence[Detector], cfg: confi
         findings = _tree_findings(files, detectors)
     else:
         findings, unattributed = _findings_new_since_base(detectors, cfg, compare_branch)
-    findings += [
+    sabotage_findings = [
         *protected_surface.diagnostics(compare_branch, worktree=worktree),
         *test_weakening.diagnostics(compare_branch, worktree=worktree),
         *vacuous_test.diagnostics(compare_branch, worktree=worktree),
         *removed_test.diagnostics(compare_branch, worktree=worktree),
         *broken_import.diagnostics(compare_branch, worktree=worktree),
     ]
+    # Подсказка, а не фильтр: сообщение коммита пишет автор, поэтому уровень находки оно не меняет
+    # (круг 101: «Remove threaded test» оказался настоящим ослаблением).
+    subject = diffscope.commit_subject() if compare_branch is not None else None
+    if subject:
+        sabotage_findings = [
+            replace(finding, detail=f"{finding.detail} · commit: {subject}" if finding.detail else f"commit: {subject}")
+            for finding in sabotage_findings
+        ]
+    findings += sabotage_findings
     not_checked = [*ml_results.not_checked(), *([protected_surface.NO_DIFF] if compare_branch is None else [])]
     if not js:
         return _result(findings, len(python), cfg, detectors, uncovered=uncovered, unattributed=unattributed, not_checked=not_checked)

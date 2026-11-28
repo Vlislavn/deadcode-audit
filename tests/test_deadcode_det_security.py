@@ -9,8 +9,8 @@ self-matches the test file content, and so the tests prove the recogniser, not a
 from pathlib import Path
 
 import pytest
-from deadcode_audit.detectors import security
 
+from deadcode_audit.detectors import security
 from deadcode_audit.detectors.security import detect, rules
 from deadcode_audit.framework import build_file_context, run_detectors
 

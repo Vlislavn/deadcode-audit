@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 
 from deadcode_audit import layout
-from deadcode_audit.overlap import clones, overlap_embed, overlaps
 from deadcode_audit.cli import main
+from deadcode_audit.overlap import clones, overlap_embed, overlaps
 from deadcode_audit.overlap.js_collect import collect_functions_with_blind
 
 

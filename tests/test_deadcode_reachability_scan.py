@@ -10,15 +10,15 @@ import json
 from pathlib import Path
 
 import pytest
+from fixtures.deadcode_cli import run_deadcode_cli
 
 from deadcode_audit.structure import reachability_scan
-from fixtures.deadcode_cli import run_deadcode_cli
 from deadcode_audit.structure.reachability import (
     _ADVISORY_DECORATED,
     _ADVISORY_ORPHANED,
-    ADVISORY_TEST_ONLY,
     _ADVISORY_TEST_SUPPORT,
     _ADVISORY_UNRESOLVED,
+    ADVISORY_TEST_ONLY,
     PublicSymbolDefinition,
 )
 

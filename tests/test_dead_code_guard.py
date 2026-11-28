@@ -5,6 +5,7 @@ Cross-module helpers are monkeypatched in the submodule where they are *used*
 package binds them.
 """
 
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -14,8 +15,6 @@ import pytest
 
 from deadcode_audit import cli, diffscope, layout
 from deadcode_audit.gates import mutation
-from deadcode_audit.structure import reachability, vulture_gate
-from deadcode_audit.overlap.clones import CloneFinding  # noqa: F401  (kept importable for downstream tests)
 from deadcode_audit.gates.mutation import (
     MutationGateStat,
     _configure_mutation_for_paths,
@@ -29,6 +28,10 @@ from deadcode_audit.gates.mutation import (
     purge_cached_test_modules,
     reap_next_mutant_child,
 )
+from deadcode_audit.overlap.clones import (
+    CloneFinding,  # noqa: F401  (kept importable for downstream tests)
+)
+from deadcode_audit.structure import reachability, vulture_gate
 from deadcode_audit.structure.reachability import (
     PublicSymbolDefinition,
     symbols_without_runtime_consumers,
@@ -39,6 +42,7 @@ from deadcode_audit.structure.vulture_gate import (
     parse_vulture_findings,
     split_blocking_advisory,
 )
+
 
 @pytest.fixture(autouse=True)
 def configured_project(tmp_path, monkeypatch):
@@ -749,3 +753,11 @@ def test_path_commands_default_to_newlines_and_allow_null(command) -> None:
     parser = cli._build_parser()
     assert parser.parse_args([command]).null is False
     assert parser.parse_args([command, "--null"]).null is True
+
+
+def test_commit_subject_is_the_first_line_of_the_head_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The subject is a hint for the reader only: it comes from the author and must never decide a severity."""
+    monkeypatch.setattr(layout, "REPO_ROOT", tmp_path)
+    for args in (["init", "-q", "-b", "main"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "Remove threaded test\n\nbody"]):
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True)
+    assert diffscope.commit_subject() == "Remove threaded test"

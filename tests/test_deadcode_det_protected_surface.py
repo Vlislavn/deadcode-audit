@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from deadcode_audit import layout
-from deadcode_audit.detectors import protected_surface
+from deadcode_audit.detectors.sabotage import protected_surface
 
 CHECK = "protected-surface/check-disabled"
 IGNORE = "protected-surface/inline-ignore"

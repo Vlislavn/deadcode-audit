@@ -29,11 +29,12 @@ from __future__ import annotations
 
 import ast
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from deadcode_audit import diffscope, layout
-from deadcode_audit.detectors.protected_surface import NOT_CHECKED
+from deadcode_audit.detectors.sabotage.protected_surface import NOT_CHECKED
 from deadcode_audit.diagnostic import (
     ENGINE_CODE_QUALITY,
     Diagnostic,
@@ -246,9 +247,65 @@ def _file_findings(compare_branch: str, path: Path, *, worktree: bool) -> list[D
     return sorted({(d.line, d.message): d for d in found}.values(), key=lambda d: d.line)
 
 
+def _test_params(source: str) -> dict[str, int]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    counts: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+            args = node.args
+            own = len(args.args) + len(args.kwonlyargs)
+            if args.args and args.args[0].arg in {"self", "cls"}:
+                own -= 1
+            counts[node.name] = own
+    return counts
+
+
+def _assert_count(source: str) -> int:
+    try:
+        return sum(1 for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Assert))
+    except SyntaxError:
+        return 0
+
+
+def _fixture_move(compare_branch: str, path: Path, *, worktree: bool) -> bool:
+    """Whether the test signatures gained parameters while the file lost no assertions.
+
+    Measured 2026-11-29 (round 102) on ``flask 5b0b9717`` ("DRYing up the test suite using pytest
+    fixtures"): 5 of its 7 findings were a fixture move, not a weakening — the body shrank because
+    ``app = flask.Flask(__name__)`` became a fixture and every assertion stayed. The true weakening in the
+    same sample (``test_dedup_cov.py``, assertions 40 -> 22) is not demoted by this test, so the finding
+    drops to info, never disappears.
+    """
+    try:
+        base = diffscope.git_output("show", f"{diffscope.merge_base(compare_branch)}:{path.as_posix()}")
+    except RuntimeError:
+        return False
+    head = layout.read_text(path) if worktree else diffscope.git_output("show", f"HEAD:{path.as_posix()}")
+    if not base.strip() or not head.strip():
+        return False
+    if _assert_count(head) < _assert_count(base):
+        return False
+    before, after = _test_params(base), _test_params(head)
+    return any(name in before and after[name] > before[name] for name in after)
+
+
 def diagnostics(compare_branch: str | None, *, worktree: bool = False) -> list[Diagnostic]:
     """Whole-tree findings for the added/changed lines of changed test files (``None`` -> nothing; :mod:`protected_surface` says "not checked")."""
     if compare_branch is None:
         return []
     paths = [p for p in diffscope.changed_files(compare_branch, suffixes=frozenset({".py"}), worktree=worktree) if layout.is_test_path(p)]
-    return [d for path in paths for d in _file_findings(compare_branch, path, worktree=worktree)]
+    findings: list[Diagnostic] = []
+    for path in paths:
+        found = _file_findings(compare_branch, path, worktree=worktree)
+        if _fixture_move(compare_branch, path, worktree=worktree):
+            found = [
+                replace(finding, severity=Severity.INFO,
+                        message=f"{finding.message} — possible fixture move: the signature gained parameters and the file lost no assertions")
+                if finding.rule == TEST_WEAKENED.rule else finding
+                for finding in found
+            ]
+        findings.extend(found)
+    return findings

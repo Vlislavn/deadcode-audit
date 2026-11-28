@@ -265,6 +265,37 @@ def find_overlaps(
     return pairs
 
 
+def _cosine_matrix(survivors: list[_SourcedFunc], embed_fn: EmbedFn, embed_min_tokens: int):
+    """Pairwise cosine of the survivors; a function is not its own neighbour and incomparable pairs are masked to -2."""
+    vectors = embed_fn([f.source for f in survivors])  # L2-normalized rows (np.ndarray)
+    matrix = vectors @ vectors.T  # dot == cosine because rows are unit-norm
+    matrix[range(len(survivors)), range(len(survivors))] = -2.0
+    for i, first in enumerate(survivors):  # no neighbours across language pools or strict JS/TS containment
+        for j in range(i + 1, len(survivors)):
+            if not _comparable(first, survivors[j], embed_min_tokens):
+                matrix[i, j] = matrix[j, i] = -2.0
+    return matrix
+
+
+def _nearest_unreported(matrix, survivors: list[_SourcedFunc], known: list[OverlapPair], *, topk: int, cosine_floor: float) -> list[tuple[int, int]]:
+    """Index pairs among each function's top-``topk`` neighbours that clear the cosine floor and pass 1 did not report."""
+    nearest = (-matrix).argsort(axis=1)[:, : min(topk, len(survivors) - 1)]
+    reported = {_pair_keys(p) for p in known}
+    chosen: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for i, row in enumerate(nearest):
+        for low, high in ((min(i, int(j)), max(i, int(j))) for j in row):
+            if (low, high) in seen:
+                continue
+            seen.add((low, high))
+            # -2.0 marks "not comparable"; below the measured background floor is not worth a reader's time
+            if matrix[low, high] <= -2.0 or matrix[low, high] < cosine_floor:
+                continue
+            if frozenset((_key(survivors[low]), _key(survivors[high]))) not in reported:
+                chosen.append((low, high))
+    return chosen
+
+
 def find_embed_candidates(
     funcs: list[_SourcedFunc],
     *,
@@ -287,32 +318,9 @@ def find_embed_candidates(
     survivors = [f for f in funcs if len(f.record.tokens) >= embed_min_tokens and f.source.strip()]
     if len(survivors) < 2:
         return []
-    vectors = embed_fn([f.source for f in survivors])  # L2-normalized rows (np.ndarray)
-    matrix = vectors @ vectors.T  # cosine matrix; dot == cosine because rows are unit-norm
-    matrix[range(len(survivors)), range(len(survivors))] = -2.0  # a function is not its own neighbour
-    for i, first in enumerate(survivors):  # no neighbours across language pools or strict JS/TS containment
-        for j in range(i + 1, len(survivors)):
-            if not _comparable(first, survivors[j], embed_min_tokens):
-                matrix[i, j] = matrix[j, i] = -2.0
-    nearest = (-matrix).argsort(axis=1)[:, : min(topk, len(survivors) - 1)]
-    reported = {_pair_keys(p) for p in known}
+    matrix = _cosine_matrix(survivors, embed_fn, embed_min_tokens)
     mixed_metadata = any(f.record.language != "python" for f in funcs)
-
-    chosen: list[tuple[int, int]] = []
-    seen: set[tuple[int, int]] = set()
-    for i, row in enumerate(nearest):
-        for j in (int(x) for x in row):
-            low, high = min(i, j), max(i, j)
-            if (low, high) in seen:
-                continue
-            seen.add((low, high))
-            if matrix[low, high] <= -2.0:  # masked: not comparable (other language pool / JS containment)
-                continue
-            if matrix[low, high] < cosine_floor:  # below the measured background floor: not worth a reader's time
-                continue
-            if frozenset((_key(survivors[low]), _key(survivors[high]))) in reported:
-                continue
-            chosen.append((low, high))
+    chosen = _nearest_unreported(matrix, survivors, known, topk=topk, cosine_floor=cosine_floor)
     if identifier_blind and any(f.blind_source for f in survivors):
         chosen = _blind_median_cut(chosen, survivors, embed_fn)
     pairs: list[OverlapPair] = []
@@ -407,6 +415,36 @@ def _language_payload(corpus: list[_SourcedFunc], *, min_tokens: int, embed_acti
     }
 
 
+def _json_payload(corpus, listings: tuple[list, list, list, list], info: dict) -> dict[str, object]:
+    """``listings`` is ``(listed pairs, listed embed pairs, all pairs, all embed pairs)``; ``info`` the run settings."""
+    pairs, embed_pairs, all_pairs, all_embed = listings
+    embed_active = info["embed_active"]
+    payload: dict[str, object] = {
+        "threshold": info["threshold"],
+        "model": info["model"],
+        "embed_active": embed_active,
+        "count": len(pairs),
+        "pairs": [_pair_json(p) for p in pairs],
+        "embed_count": len(embed_pairs),
+        "embed_pairs": [_pair_json(p) for p in embed_pairs],
+        "functions_scanned": len(corpus),
+        "functions_embedded": info["eligible"] if embed_active else 0,
+        "functions_compared": info["eligible"],
+        "pairs_above_threshold": len(all_pairs),
+        "pairs_demoted_hidden": info["demoted_total"],
+        "embed_pairs_total": len(all_embed),
+        "identifier_blind": info["identifier_blind"],
+        "min_tokens": info["min_tokens"],
+    }
+    if embed_active:
+        from deadcode_audit.overlap import overlap_embed
+
+        payload["embedding"] = overlap_embed.model_metadata()
+    if any(f.record.language != "python" for f in corpus):
+        payload.update(_language_payload(corpus, min_tokens=info["min_tokens"], embed_active=embed_active))
+    return payload
+
+
 def run(*, threshold: float, top: int, min_tokens: int, no_embed: bool, model: str, as_json: bool,
         paths: list[str] | None = None, show_all: bool = False) -> int:
     """Build the corpus, run pass 1 (+ pass 2 unless ``no_embed``/unavailable), render, ALWAYS return 0."""
@@ -438,29 +476,12 @@ def run(*, threshold: float, top: int, min_tokens: int, no_embed: bool, model: s
     pairs, embed_pairs = (listed[:top], listed_embed[:top]) if top > 0 else (listed, listed_embed)
     embed_active = embed_fn is not None
     if as_json:
-        from deadcode_audit.overlap import overlap_embed
-
-        payload: dict[str, object] = {
-            "threshold": threshold,
-            "model": model if embed_active else None,
-            "embed_active": embed_active,
-            "count": len(pairs),
-            "pairs": [_pair_json(p) for p in pairs],
-            "embed_count": len(embed_pairs),
-            "embed_pairs": [_pair_json(p) for p in embed_pairs],
-            "functions_scanned": len(corpus),
-            "functions_embedded": eligible if embed_active else 0,
-            "functions_compared": eligible,
-            "pairs_above_threshold": len(all_pairs),
-            "pairs_demoted_hidden": demoted_total,
-            "embed_pairs_total": len(all_embed),
-            "identifier_blind": embed_active and use_blind,
-            "min_tokens": min_tokens,
-        }
-        if embed_active:
-            payload["embedding"] = overlap_embed.model_metadata()
-        if any(f.record.language != "python" for f in corpus):
-            payload.update(_language_payload(corpus, min_tokens=min_tokens, embed_active=embed_active))
+        payload = _json_payload(
+            corpus, (pairs, embed_pairs, all_pairs, all_embed),
+            {"threshold": threshold, "min_tokens": min_tokens, "model": model if embed_active else None,
+             "embed_active": embed_active, "eligible": eligible, "identifier_blind": embed_active and use_blind,
+             "demoted_total": demoted_total},
+        )
         print(json.dumps(payload, indent=2))
     else:
         print(_render_human(pairs, embed_pairs, embed_active=embed_active, threshold=threshold, model=model,

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from deadcode_audit import diffscope, layout
-from deadcode_audit.framework import safe_parse
+from deadcode_audit.framework import call_name, safe_parse
 from deadcode_audit.overlap import clones
 
 # --- Redundant transform tables (semantic-principle driven, conservative) ---
@@ -89,13 +89,6 @@ class RedundancyFinding:
     message: str
 
 
-def _call_name(node: ast.expr) -> str | None:
-    """Return the bare callable name for ``f(...)`` / module-less calls, else None."""
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-        return node.func.id
-    return None
-
-
 def _is_simple_unary_call(node: ast.expr) -> bool:
     """True for ``f(x)`` — exactly one positional argument, no keywords, no ``*args``.
 
@@ -152,6 +145,13 @@ def _dictcomp_is_identity(node: ast.DictComp) -> bool:
     return isinstance(key, ast.Name) and isinstance(value, ast.Name) and key.id == names[0] and value.id == names[1]
 
 
+_COMPREHENSION_MESSAGES = {
+    ast.ListComp: "[x for x in it] is reducible to list(it)",
+    ast.SetComp: "{x for x in it} is reducible to set(it)",
+    ast.GeneratorExp: "(x for x in it) is reducible to iter(it)",
+}
+
+
 class _RedundancyVisitor(ast.NodeVisitor):
     """Collect redundant-transform findings from one module AST."""
 
@@ -159,51 +159,36 @@ class _RedundancyVisitor(ast.NodeVisitor):
         self.path = path
         self.findings: list[RedundancyFinding] = []
 
+    def _add(self, node: ast.AST, kind: str, message: str) -> None:
+        self.findings.append(RedundancyFinding(self.path, node.lineno, kind, message))
+
+    def _check_composition(self, node: ast.Call, outer: str, inner_node: ast.expr) -> None:
+        inner = call_name(inner_node)
+        if inner is not None and outer == inner and outer in IDEMPOTENT_CALLABLES:
+            # Self-application: only redundant when neither call carries extra args
+            # (guards the multi-key ``sorted(sorted(x, key=a), key=b)`` / ``dict(dict(x), k=v)`` idioms).
+            if _is_simple_unary_call(node) and _is_simple_unary_call(inner_node):
+                self._add(node, "collapsible-composition",
+                          f"{outer}({outer}(...)) is reducible to {outer}(...) — redundant self-application")
+        elif inner is not None and (outer, inner) in COLLAPSIBLE_COMPOSITIONS:
+            self._add(node, "collapsible-composition",
+                      f"{outer}({inner}(...)) is reducible to {outer}(...) — redundant {inner}() inside {outer}()")
+        # identity map: list/set/tuple(map(lambda a: a, it))
+        if (
+            inner == "map"
+            and outer in _IDENTITY_MAP_CONSUMERS
+            and isinstance(inner_node, ast.Call)
+            and inner_node.args
+            and _is_identity_lambda(inner_node.args[0])
+        ):
+            self._add(node, "identity-map", f"{outer}(map(lambda a: a, ...)) is an identity map")
+
     def visit_Call(self, node: ast.Call) -> None:
-        outer = _call_name(node)
+        outer = call_name(node)
         if outer is not None and node.args:
-            inner_node = node.args[0]
-            inner = _call_name(inner_node)
-            if inner is not None and outer == inner and outer in IDEMPOTENT_CALLABLES:
-                # Self-application: only redundant when neither call carries extra args
-                # (guards the multi-key ``sorted(sorted(x, key=a), key=b)`` / ``dict(dict(x), k=v)`` idioms).
-                if _is_simple_unary_call(node) and _is_simple_unary_call(inner_node):
-                    self.findings.append(
-                        RedundancyFinding(
-                            self.path,
-                            node.lineno,
-                            "collapsible-composition",
-                            f"{outer}({outer}(...)) is reducible to {outer}(...) — redundant self-application",
-                        )
-                    )
-            elif inner is not None and (outer, inner) in COLLAPSIBLE_COMPOSITIONS:
-                self.findings.append(
-                    RedundancyFinding(
-                        self.path,
-                        node.lineno,
-                        "collapsible-composition",
-                        f"{outer}({inner}(...)) is reducible to {outer}(...) — redundant {inner}() inside {outer}()",
-                    )
-                )
-            # identity map: list/set/tuple(map(lambda a: a, it)) or bare map(...)
-            if (
-                inner == "map"
-                and outer in _IDENTITY_MAP_CONSUMERS
-                and isinstance(inner_node, ast.Call)
-                and inner_node.args
-                and _is_identity_lambda(inner_node.args[0])
-            ):
-                self.findings.append(
-                    RedundancyFinding(
-                        self.path, node.lineno, "identity-map", f"{outer}(map(lambda a: a, ...)) is an identity map"
-                    )
-                )
+            self._check_composition(node, outer, node.args[0])
         if outer == "map" and node.args and _is_identity_lambda(node.args[0]):
-            self.findings.append(
-                RedundancyFinding(
-                    self.path, node.lineno, "identity-map", "map(lambda a: a, ...) returns its input unchanged"
-                )
-            )
+            self._add(node, "identity-map", "map(lambda a: a, ...) returns its input unchanged")
         self.generic_visit(node)
 
     def visit_UnaryOp(self, node: ast.UnaryOp) -> None:
@@ -224,32 +209,14 @@ class _RedundancyVisitor(ast.NodeVisitor):
             )
         self.generic_visit(node)
 
-    def visit_ListComp(self, node: ast.ListComp) -> None:
+    def _visit_comprehension(self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp) -> None:
         if _comprehension_is_identity(node.generators, node.elt):
             self.findings.append(
-                RedundancyFinding(
-                    self.path, node.lineno, "identity-comprehension", "[x for x in it] is reducible to list(it)"
-                )
+                RedundancyFinding(self.path, node.lineno, "identity-comprehension", _COMPREHENSION_MESSAGES[type(node)])
             )
         self.generic_visit(node)
 
-    def visit_SetComp(self, node: ast.SetComp) -> None:
-        if _comprehension_is_identity(node.generators, node.elt):
-            self.findings.append(
-                RedundancyFinding(
-                    self.path, node.lineno, "identity-comprehension", "{x for x in it} is reducible to set(it)"
-                )
-            )
-        self.generic_visit(node)
-
-    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
-        if _comprehension_is_identity(node.generators, node.elt):
-            self.findings.append(
-                RedundancyFinding(
-                    self.path, node.lineno, "identity-comprehension", "(x for x in it) is reducible to iter(it)"
-                )
-            )
-        self.generic_visit(node)
+    visit_ListComp = visit_SetComp = visit_GeneratorExp = _visit_comprehension
 
     def visit_DictComp(self, node: ast.DictComp) -> None:
         if _dictcomp_is_identity(node):
@@ -274,6 +241,19 @@ def find_redundant_transforms(source: str, path: Path) -> list[RedundancyFinding
     visitor = _RedundancyVisitor(path)
     visitor.visit(tree)
     return sorted(visitor.findings, key=lambda f: (f.line, f.kind))
+
+
+def _unique_clones(clone_findings: list[clones.CloneFinding]) -> list[clones.CloneFinding]:
+    """Clones are ADVISORY (parallel interface implementations are legitimately structural duplicates);
+    symmetric A~B / B~A pairs, both of which can be in the changed set, collapse to one."""
+    seen_pairs: set[frozenset[tuple[str, int]]] = set()
+    unique: list[clones.CloneFinding] = []
+    for clone in clone_findings:
+        key = frozenset({(clone.file_path.as_posix(), clone.line), (clone.other_file.as_posix(), clone.other_line)})
+        if key not in seen_pairs:
+            seen_pairs.add(key)
+            unique.append(clone)
+    return unique
 
 
 def run_check(compare_branch: str, *, threshold: float, min_tokens: int) -> int:
@@ -304,16 +284,7 @@ def run_check(compare_branch: str, *, threshold: float, min_tokens: int) -> int:
     ]
     clone_findings = clones.find_near_duplicate_functions(targets, corpus, threshold=threshold, min_tokens=min_tokens)
 
-    # Clones are ADVISORY: parallel interface implementations are legitimately structural
-    # duplicates, so surfacing-for-review (not hard-blocking) is the right severity.
-    # Collapse symmetric A~B / B~A pairs (both can be in the changed set) to one line.
-    seen_pairs: set[frozenset[tuple[str, int]]] = set()
-    unique_clones: list[clones.CloneFinding] = []
-    for clone in clone_findings:
-        key = frozenset({(clone.file_path.as_posix(), clone.line), (clone.other_file.as_posix(), clone.other_line)})
-        if key not in seen_pairs:
-            seen_pairs.add(key)
-            unique_clones.append(clone)
+    unique_clones = _unique_clones(clone_findings)
     if unique_clones:
         print(f"[advisory, non-blocking] {len(unique_clones)} changed function(s) closely mirror an existing one:")
         for clone in unique_clones:

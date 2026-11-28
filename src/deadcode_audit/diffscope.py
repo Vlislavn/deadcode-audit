@@ -143,6 +143,30 @@ def changed_files(compare_branch: str, *, suffixes: frozenset[str], worktree: bo
     return files
 
 
+def deleted_files(compare_branch: str, *, suffixes: frozenset[str], worktree: bool = False) -> list[Path]:
+    """Return tracked sources the diff deleted; unlike :func:`changed_files` they are gone from the tree.
+
+    A file deleted as a whole carries removals that never reach :func:`changed_files` (its filter keeps
+    ``ACMR`` and skips paths missing from the tree), so a rule that judges deletions needs them separately.
+    """
+    diff_output = _git_output("diff", "--name-only", "--diff-filter=D", diff_range(merge_base(compare_branch), worktree=worktree))
+    return [Path(line) for line in diff_output.splitlines() if Path(line).suffix in suffixes]
+
+
+def commit_subject() -> str | None:
+    """Subject line of the head commit, or ``None`` outside a repository.
+
+    Used as a *hint* in the finding detail only: measured 2026-11-29 (round 101) the text is written by
+    the author, so it must never change a finding's severity — "chore: remove obsolete test" would hide a
+    real weakening.
+    """
+    try:
+        subject = _git_output("log", "-1", "--format=%s", "HEAD").strip()
+    except RuntimeError:
+        return None
+    return subject or None
+
+
 def changed_python_files(compare_branch: str) -> list[Path]:
     """Return changed tracked Python files relative to the compare branch."""
     return changed_files(compare_branch, suffixes=frozenset({".py"}))
@@ -153,35 +177,29 @@ def changed_src_python_files(compare_branch: str) -> list[Path]:
     return [path for path in changed_python_files(compare_branch) if layout.is_runtime_python_path(path)]
 
 
-def parse_added_lines(diff_text: str) -> set[int]:
-    """Return new-side line numbers added or modified in a ``git diff -U0`` patch."""
-    added: set[int] = set()
+def _new_side_lines(diff_text: str, *, count_deletions: bool) -> set[int]:
+    lines: set[int] = set()
     for raw_line in diff_text.splitlines():
         match = _DIFF_HUNK_RE.match(raw_line)
         if match is None:
             continue
         start = int(match.group("start"))
         count = 1 if match.group("count") is None else int(match.group("count"))
-        added.update(range(start, start + count))
-    return added
+        if count:
+            lines.update(range(start, start + count))
+        elif count_deletions:
+            lines.update((start, start + 1))
+    return lines
+
+
+def parse_added_lines(diff_text: str) -> set[int]:
+    """Return new-side line numbers added or modified in a ``git diff -U0`` patch."""
+    return _new_side_lines(diff_text, count_deletions=False)
 
 
 def parse_touched_lines(diff_text: str) -> set[int]:
-    """Return new-side lines a ``git diff -U0`` patch touched, counting pure deletions.
-
-    Like ``parse_added_lines`` but a zero-count hunk (lines removed, none added) marks the
-    surrounding new-side lines ``start`` and ``start + 1`` so a deletion inside a function
-    still touches it.
-    """
-    touched: set[int] = set()
-    for raw_line in diff_text.splitlines():
-        match = _DIFF_HUNK_RE.match(raw_line)
-        if match is None:
-            continue
-        start = int(match.group("start"))
-        count = 1 if match.group("count") is None else int(match.group("count"))
-        touched.update(range(start, start + count) if count else (start, start + 1))
-    return touched
+    """Like :func:`parse_added_lines`, but a pure deletion marks the surrounding lines ``start``/``start + 1``."""
+    return _new_side_lines(diff_text, count_deletions=True)
 
 
 class Hunk(NamedTuple):

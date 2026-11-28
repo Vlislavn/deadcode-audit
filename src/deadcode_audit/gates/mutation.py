@@ -430,6 +430,30 @@ def _restrict_coverage_to_touched(mutmut_main: Any, touched: dict[str, frozenset
     return lambda: setattr(mutmut_main, "gather_coverage", real_gather)
 
 
+def _run_tracked(mutmut_main: Any, touched: dict[str, frozenset[int]] | None) -> None:
+    """Run mutmut with ``fork``/``wait`` wrapped so every mutant child is reaped, then restore both."""
+    real_fork, real_wait = os.fork, os.wait
+    mutant_children: set[int] = set()
+
+    def tracking_fork() -> int:
+        pid = real_fork()
+        if pid:
+            mutant_children.add(pid)
+        return pid
+
+    undo_restrict = _restrict_coverage_to_touched(mutmut_main, touched) if touched else None
+    os.fork = tracking_fork  # type: ignore[assignment]
+    os.wait = lambda: reap_next_mutant_child(real_wait, mutant_children)  # type: ignore[assignment]
+    try:
+        _purge_original_source_modules()
+        mutmut_main._run([], None)
+    finally:
+        os.fork = real_fork  # type: ignore[assignment]
+        os.wait = real_wait  # type: ignore[assignment]
+        if undo_restrict is not None:
+            undo_restrict()
+
+
 def _run_mutmut_for_paths(paths: list[Path], touched: dict[str, frozenset[int]] | None = None) -> int:
     """Execute mutmut for the provided paths using the repo's shared config.
 
@@ -453,34 +477,11 @@ def _run_mutmut_for_paths(paths: list[Path], touched: dict[str, frozenset[int]] 
 
     _patch_pass_isolation()
     _patch_macos_proxy_lookup()
-    real_fork = os.fork
-    real_wait = os.wait
-    mutant_children: set[int] = set()
-
-    def tracking_fork() -> int:
-        pid = real_fork()
-        if pid:
-            mutant_children.add(pid)
-        return pid
-
-    undo_restrict = _restrict_coverage_to_touched(mutmut_main, touched) if touched else None
-    os.fork = tracking_fork  # type: ignore[assignment]
-    os.wait = lambda: reap_next_mutant_child(real_wait, mutant_children)  # type: ignore[assignment]
-    try:
-        _purge_original_source_modules()
-        mutmut_main._run([], None)
-    finally:
-        os.fork = real_fork  # type: ignore[assignment]
-        os.wait = real_wait  # type: ignore[assignment]
-        if undo_restrict is not None:
-            undo_restrict()
+    _run_tracked(mutmut_main, touched)
     stat = _load_mutation_gate_stat()
     if not any(vars(stat).values()):
         print("No mutants generated")
-    print(
-        f"Mutation kill rate: {kill_rate(stat):.1%} "
-        f"(killed={stat.killed}, survived={stat.survived}, floor={min_kill_rate():.0%})"
-    )
+    print(f"Mutation kill rate: {kill_rate(stat):.1%} (killed={stat.killed}, survived={stat.survived}, floor={min_kill_rate():.0%})")
     exit_code = mutation_gate_exit_code(stat)
     if exit_code != 0:
         print(f"Mutation gate failed: {', '.join(mutation_gate_failures(stat))}")

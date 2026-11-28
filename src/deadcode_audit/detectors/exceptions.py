@@ -226,9 +226,11 @@ def _shielding_reraises(tree: ast.AST) -> set[ast.ExceptHandler]:
     shielding: set[ast.ExceptHandler] = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.Try, ast.TryStar)):
-            for index, handler in enumerate(node.handlers):
-                if _may_be_caught_later(handler, node.handlers[index + 1 :]):
-                    shielding.add(handler)
+            shielding.update(
+                handler
+                for index, handler in enumerate(node.handlers)
+                if _may_be_caught_later(handler, node.handlers[index + 1 :])
+            )
     return shielding
 
 

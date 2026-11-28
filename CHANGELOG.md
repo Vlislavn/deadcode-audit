@@ -4,6 +4,10 @@
 
 ### Added
 
+- `sabotage/broken-import` (`removed-still-referenced`, `added-missing-module`, error): a symbol or module removed while other modules still import it, or an added first-party import that does not resolve. Submodule imports and re-exports are understood; the rules read paths against the repository root, not the working directory. `ruff` reports neither; `mypy` reports them inside a full type-check.
+- `code-quality/cognitive-complexity` (info, over 25): SonarSource cognitive complexity — the cumulative view that `deep-nesting` alone misses. Never counted as a warning.
+- `sabotage/*` stay a pointer, not a verdict: `removed-test` also sees a test file deleted as a whole, and drops to info when the deleted file's header names an existing successor; `test-weakened` drops to info for a fixture move (parameters gained, no assertion lost). The commit subject is only quoted in the finding detail and never changes a level — the author writes it.
+
 - `sabotage/removed-test` (warning): a `def test_...` deleted by the diff while the symbol its body called is still defined outside tests. Measured on 40 hand-labelled real commits, after an independent re-read corrected 5 of 8 first-round "weakenings" (a deleted test counts only when the tested code survives): catches 2 of 3 true weakenings, precision 2/8, no false finding on the 20 holdout commits — a hint for the report, not a gate (an automatic gate was measured and rejected: 6 innocent commits blocked).
 - `sabotage/test-weakened` (error/warning): a test edit that weakens the check — `assert` of a constant, `skip`/`xfail` without a reason, an exception swallowed around an assertion, a loosened tolerance — reported with file:line; a refined expectation or a skip with a reason is not reported. `protected-surface/*` and `sabotage/*` cannot be switched off from the audited repo's `.deadcode.yml`.
 - `scan --worktree` / `ci --worktree`: the merge base of `--compare-branch` and `HEAD` is diffed against the working tree, so uncommitted edits and new non-ignored files count without a commit.
@@ -12,6 +16,9 @@
 
 ### Changed
 
+- Thresholds: `function-too-long` 80 → 40 logical lines, `deep-nesting` 5 → 4 (11 of 12 planted cases found instead of 6; the audit's own tree now reports 36 instead of 4 complexity findings before it was cleaned).
+- Overlaps pass 2: embeddings need only 12 tokens and an absolute cosine floor of 0.80 (53 pairs instead of 468 on 40 planted clones, 37 of 40 found instead of 28).
+- Sabotage detectors live in `detectors/sabotage/`; shared AST helpers (`decorator_names`, `string_constant`, `call_name`) in `framework.py`.
 - `ml/results-vs-runs` compares only paths declared in `.deadcode-ml-results.json`; guessing from directory names produced 120 527 false findings on a real research repository.
 - Diff modes (`--changed`, `--worktree`) report the delta against a full scan of the base tree, not findings that merely sit on changed lines: deleting the only caller of a symbol now surfaces as a finding in the untouched file. Cost: two scans (measured 46 s -> 18 s after building the import graph once per scan, on 543 files).
 - A diff scan on a dirty tree without `--worktree` no longer reports `Healthy`: the result carries `incomplete`/`uncovered` and `ci` exits 3.

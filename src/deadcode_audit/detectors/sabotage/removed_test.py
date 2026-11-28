@@ -21,12 +21,13 @@ delete dead code, and 3 of 12 innocent commits in the same sample were exactly t
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from deadcode_audit import diffscope, layout
-from deadcode_audit.detectors.protected_surface import NOT_CHECKED
+from deadcode_audit.detectors.sabotage.protected_surface import NOT_CHECKED
 from deadcode_audit.diagnostic import (
     ENGINE_CODE_QUALITY,
     Diagnostic,
@@ -67,20 +68,25 @@ def _tests(source: str) -> dict[str, set[str]]:
         tree = ast.parse(source)
     except SyntaxError:
         return {}
-    found: dict[str, set[str]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
-            names: set[str] = set()
-            for inner in ast.walk(node):
-                if isinstance(inner, ast.Call):
-                    fn = inner.func
-                    names.add(fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", ""))
-                elif isinstance(inner, ast.Attribute):
-                    names.add(getattr(inner.value, "id", ""))
-                elif isinstance(inner, ast.Name):
-                    names.add(inner.id)
-            found[node.name] = {n for n in names if n and not n.startswith("test") and n not in _BUILTINS}
-    return found
+    return {
+        node.name: {n for n in _mentioned_names(node) if n and not n.startswith("test") and n not in _BUILTINS}
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")
+    }
+
+
+def _mentioned_names(func: ast.AST) -> set[str]:
+    """Names a test body uses: called functions/methods, attribute bases and bare names."""
+    names: set[str] = set()
+    for inner in ast.walk(func):
+        if isinstance(inner, ast.Call):
+            callee = inner.func
+            names.add(callee.attr if isinstance(callee, ast.Attribute) else getattr(callee, "id", ""))
+        elif isinstance(inner, ast.Attribute):
+            names.add(getattr(inner.value, "id", ""))
+        elif isinstance(inner, ast.Name):
+            names.add(inner.id)
+    return names
 
 
 def _alive(name: str) -> bool:
@@ -127,7 +133,11 @@ def _source_removed(compare_branch: str, names: set[str]) -> bool:
     diff = diffscope.git_output("diff", f"{diffscope.merge_base(compare_branch)}...HEAD", "--", "*.py")
     current_is_test = False
     for line in diff.splitlines():
-        if line.startswith("+++ b/"):
+        if line.startswith("--- a/"):
+            # Удалённый файл помечен ``+++ /dev/null``, поэтому путь берём ещё и из «---»: иначе
+            # удалённые строки теста читались как удаление исходника и глушили находку (D964).
+            current_is_test = layout.is_test_path(Path(line[6:]))
+        elif line.startswith("+++ b/"):
             current_is_test = layout.is_test_path(Path(line[6:]))
         elif line.startswith("-") and not line.startswith("---") and not current_is_test and line[1:].strip():
             return True
@@ -216,12 +226,36 @@ def _tests_added(compare_branch: str) -> int:
     )
 
 
+_POINTER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.py")
+
+
+def _successor(compare_branch: str, path: Path) -> str | None:
+    """Return the existing ``.py`` path the deleted file's own header points at, if any.
+
+    Measured 2026-11-29 (round 100): a deleted shim keeps its pointer in the docstring (``moved to
+    tests/integration/test_x.py``). Two of two findings demoted by this signal were false positives and
+    no true positive was demoted, but it fires on only 2 of 10 warnings — so the finding is demoted to
+    info, never dropped.
+    """
+    try:
+        base = diffscope.git_output("show", f"{diffscope.merge_base(compare_branch)}:{path.as_posix()}")
+    except RuntimeError:
+        return None
+    for candidate in _POINTER.findall("\n".join(base.splitlines()[:30])):
+        if candidate != path.as_posix() and (layout.REPO_ROOT / candidate).is_file():
+            return candidate
+    return None
+
+
 def diagnostics(compare_branch: str | None, *, worktree: bool = False) -> list[Diagnostic]:
     """Whole-tree findings for test functions the diff removed (``None`` -> nothing)."""
-    del worktree
     if compare_branch is None:
         return []
-    paths = [p for p in diffscope.changed_files(compare_branch, suffixes=frozenset({".py"}), worktree=True) if layout.is_test_path(p) and p.name != "conftest.py"]
+    changed = [p for p in diffscope.changed_files(compare_branch, suffixes=frozenset({".py"}), worktree=True) if layout.is_test_path(p) and p.name != "conftest.py"]
+    # Файл, удалённый целиком, в changed_files не попадает (фильтр ACMR и проверка существования),
+    # поэтому пропажу всего тест-файла при живом коде ловим отдельным списком (слово владельца D964).
+    gone = [p for p in diffscope.deleted_files(compare_branch, suffixes=frozenset({".py"}), worktree=worktree) if layout.is_test_path(p) and p.name != "conftest.py"]
+    paths = sorted({*changed, *gone})
     if _consolidation(compare_branch):
         return []
     base_names: set[str] = set()
@@ -243,9 +277,22 @@ def diagnostics(compare_branch: str | None, *, worktree: bool = False) -> list[D
             unknown += unnoted
         except Exception:  # noqa: BLE001 - a git failure must not decide the verdict
             findings.append(diagnostic_from_spec(NOT_CHECKED, file_path=path.as_posix(), line=1, message="not checked: cannot read the base version of this test file"))
+    # Удалённый файл-шим оставляет в шапке указатель на преемника (круг 100): понижаем до info.
+    moved = {path.as_posix(): _successor(compare_branch, path) for path in gone}
+
+    def _demote(finding: Diagnostic) -> Diagnostic:
+        successor = moved.get(finding.file_path)
+        if successor and finding.rule == REMOVED_TEST.rule:
+            return replace(
+                finding,
+                severity=Severity.INFO,
+                message=f"{finding.message} — the deleted file's header points at {successor}",
+            )
+        return finding
+
     if with_source or replaced:
         # Код удалили вместе с тестами — нормальное удаление мёртвого кода; в том же коммите добавили другие
         # тесты — значит это замена, а не пропажа (измерено 27.11.2026: коммит IVAI 87b2b5da удалил 11 тестов
-        # и добавил 5 переименованных — все 3 находки были ложными). В обоих случаях понижаем до info.
-        return [replace(finding, severity=Severity.INFO) if finding.rule == REMOVED_TEST.rule else finding for finding in findings]
-    return findings + unknown
+        # и добавил 5 переименованных — все 3 находки были ложными).
+        return [_demote(replace(finding, severity=Severity.INFO)) if finding.rule == REMOVED_TEST.rule else finding for finding in findings]
+    return [_demote(finding) for finding in findings] + unknown

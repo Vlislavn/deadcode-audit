@@ -9,10 +9,10 @@ import json
 from pathlib import Path
 
 import pytest
+from fixtures.deadcode_cli import run_deadcode_cli
 
 from deadcode_audit import config
 from deadcode_audit.structure import cycles
-from fixtures.deadcode_cli import run_deadcode_cli
 
 # --- Tarjan SCC / find_cycles ---
 

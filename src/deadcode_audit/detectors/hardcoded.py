@@ -212,21 +212,16 @@ def _value_string_constants(tree: ast.Module, docstring_ids: set[int]) -> list[_
     """
     candidates: list[_Candidate] = []
     for parent in ast.walk(tree):
-        # Assignment / annotated-assignment right-hand side(s).
-        if isinstance(parent, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            for node in _string_operand_nodes(parent.value):
-                if id(node) not in docstring_ids:
-                    candidates.append(_Candidate(str(node.value), node.lineno))
-        # Call positional + keyword arguments.
-        elif isinstance(parent, ast.Call):
-            for arg in parent.args:
-                candidates.extend(_Candidate(str(n.value), n.lineno) for n in _string_operand_nodes(arg))
-            for kw in parent.keywords:
-                candidates.extend(_Candidate(str(n.value), n.lineno) for n in _string_operand_nodes(kw.value))
-        # Default values for function parameters.
-        elif isinstance(parent, ast.arguments):
-            for default in (*parent.defaults, *parent.kw_defaults):
-                candidates.extend(_Candidate(str(n.value), n.lineno) for n in _string_operand_nodes(default))
+        if isinstance(parent, (ast.Assign, ast.AnnAssign, ast.AugAssign)):  # right-hand side
+            nodes = [n for n in _string_operand_nodes(parent.value) if id(n) not in docstring_ids]
+        elif isinstance(parent, ast.Call):  # positional + keyword arguments
+            values = [*parent.args, *(kw.value for kw in parent.keywords)]
+            nodes = [n for value in values for n in _string_operand_nodes(value)]
+        elif isinstance(parent, ast.arguments):  # parameter defaults
+            nodes = [n for default in (*parent.defaults, *parent.kw_defaults) for n in _string_operand_nodes(default)]
+        else:
+            continue
+        candidates.extend(_Candidate(str(n.value), n.lineno) for n in nodes)
     return candidates
 
 

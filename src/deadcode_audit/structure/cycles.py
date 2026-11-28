@@ -140,6 +140,17 @@ class Tie(NamedTuple):
     site: tuple[str, int]
 
 
+def _module_ties(tree: ast.Module, dotted: str, path: Path, nodes: dict[str, Path]) -> list[Tie]:
+    """One :class:`Tie` per runtime import of ``tree`` that resolves to another internal module."""
+    uses = _attribute_uses(tree)
+    return [
+        Tie(dotted, target, lazy, frozenset(names), (path.as_posix(), node.lineno))
+        for node, lazy in _runtime_imports(tree)
+        for target, names in _import_names(node, dotted, path.name == "__init__.py", nodes, uses)
+        if target != dotted  # a self-import is degenerate, not a cycle
+    ]
+
+
 def collect_ties() -> tuple[list[Tie], int]:
     """Walk every ``src/`` module's runtime imports ONCE: one :class:`Tie` per ``(src, dst, lazy)`` edge.
 
@@ -151,24 +162,12 @@ def collect_ties() -> tuple[list[Tie], int]:
     for dotted, path in nodes.items():
         tree = safe_parse(layout.read_text(path))
         if tree is None:
-            print(
-                f"warning: {path.as_posix()} does not parse; treating as no imports",
-                file=sys.stderr,
-            )
+            print(f"warning: {path.as_posix()} does not parse; treating as no imports", file=sys.stderr)
             unparsed += 1
             continue
-        uses = _attribute_uses(tree)
-        for node, lazy in _runtime_imports(tree):
-            for target, names in _import_names(node, dotted, path.name == "__init__.py", nodes, uses):
-                if target != dotted:  # a self-import is degenerate, not a cycle
-                    tie = Tie(
-                        dotted,
-                        target,
-                        lazy,
-                        frozenset(names),
-                        (path.as_posix(), node.lineno),
-                    )
-                    acc[(dotted, target, lazy)] = _merge(acc.get((dotted, target, lazy)), tie)
+        for tie in _module_ties(tree, dotted, path, nodes):
+            key = (tie.src, tie.dst, tie.lazy)
+            acc[key] = _merge(acc.get(key), tie)
     return list(acc.values()), unparsed
 
 
@@ -176,13 +175,7 @@ def _merge(old: Tie | None, new: Tie) -> Tie:
     """Combine two ties of the same edge: union of names, earliest site, lazy only if both are."""
     if old is None:
         return new
-    return Tie(
-        new.src,
-        new.dst,
-        old.lazy and new.lazy,
-        old.names | new.names,
-        min(old.site, new.site),
-    )
+    return Tie(new.src, new.dst, old.lazy and new.lazy, old.names | new.names, min(old.site, new.site))
 
 
 def build_import_graph(*, include_lazy: bool = True, ties: list[Tie] | None = None) -> dict[str, set[str]]:
@@ -198,6 +191,14 @@ def build_import_graph(*, include_lazy: bool = True, ties: list[Tie] | None = No
         if include_lazy or not tie.lazy:
             edges.add(tie.dst)
     return graph
+
+
+def _pop_component(stack: list[str], on_stack: dict[str, bool], root: str) -> list[str]:
+    component = [stack.pop()]
+    while component[-1] != root:
+        component.append(stack.pop())
+    on_stack.update(dict.fromkeys(component, False))
+    return component
 
 
 def tarjan_scc(graph: dict[str, set[str]]) -> list[list[str]]:
@@ -239,11 +240,7 @@ def tarjan_scc(graph: dict[str, set[str]]) -> list[list[str]]:
                 continue
             # all successors processed: this node is done
             if lowlink[node] == index_of[node]:
-                component = [stack.pop()]
-                while component[-1] != node:
-                    component.append(stack.pop())
-                on_stack.update(dict.fromkeys(component, False))
-                sccs.append(component)
+                sccs.append(_pop_component(stack, on_stack, node))
             work.pop()
             if work:
                 parent = work[-1][0]

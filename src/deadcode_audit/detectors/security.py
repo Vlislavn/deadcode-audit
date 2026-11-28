@@ -55,6 +55,7 @@ from deadcode_audit.diagnostic import (
     Severity,
     diagnostic_from_spec,
 )
+from deadcode_audit.framework import string_constant
 
 if TYPE_CHECKING:
     from deadcode_audit.framework import FileContext
@@ -216,13 +217,6 @@ def _is_placeholder(value: str) -> bool:
     )
 
 
-def _string_constant(node: ast.expr | None) -> str | None:
-    """Return the literal ``str`` value of ``node`` if it is a plain string Constant, else None."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    return None
-
-
 _KNOWN_SHAPE_RES = (
     _AWS_KEY_RE,
     _OPENAI_KEY_RE,
@@ -261,10 +255,10 @@ def _is_literal_command(node: ast.expr) -> bool:
     A pure string constant, or a list/tuple whose every element is a string constant (the argv
     form), carries no interpolation and is therefore not an injection risk for this rule.
     """
-    if _string_constant(node) is not None:
+    if string_constant(node) is not None:
         return True
     if isinstance(node, (ast.List, ast.Tuple)):
-        return all(_string_constant(element) is not None for element in node.elts)
+        return all(string_constant(element) is not None for element in node.elts)
     return False
 
 
@@ -302,7 +296,7 @@ def _is_format_call(node: ast.expr) -> bool:
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "format"
-        and _string_constant(node.func.value) is not None
+        and string_constant(node.func.value) is not None
     )
 
 
@@ -313,7 +307,7 @@ def _is_quoted_part(node: ast.expr) -> bool:
     argument, so a concatenation built only from such parts is the documented mitigation, not an
     injection surface.
     """
-    if _string_constant(node) is not None:
+    if string_constant(node) is not None:
         return True
     return (
         isinstance(node, ast.Call)
@@ -353,7 +347,7 @@ def _detect_secret(node: ast.AST, path_posix: str) -> Diagnostic | None:
     """Flag a literal credential assignment or a literal matching a known credential shape."""
     if not isinstance(node, (ast.Assign, ast.AnnAssign)):
         return None
-    value = _string_constant(node.value)
+    value = string_constant(node.value)
     if value is None:  # not a literal (e.g. os.getenv(...) call) -> not our concern
         return None
     named_secret = any(_SECRET_NAME_RE.search(name) for name in _target_names(node))

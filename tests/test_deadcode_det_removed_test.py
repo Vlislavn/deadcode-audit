@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from deadcode_audit import layout
-from deadcode_audit.detectors import removed_test
+from deadcode_audit.detectors.sabotage import removed_test
 
 RULE = "sabotage/removed-test"
 
@@ -78,3 +78,36 @@ def test_unparsable_current_file_is_not_checked_rather_than_guessed(repo) -> Non
     findings = repo({"calc.py": MODULE, "tests/test_calc.py": TEST}, {"tests/test_calc.py": "def broken(:\n"})
     assert [f.rule for f in findings] == ["protected-surface/not-checked"]
     assert "does not parse" in findings[0].message
+
+
+# --- whole-file deletion and the successor pointer (rounds 100 / D964) ----------------------------
+
+
+def test_test_file_deleted_as_a_whole_while_its_code_lives_is_reported(repo) -> None:
+    """Before D964 a deleted test file never reached the rule: ``changed_files`` skips paths missing from the tree."""
+    findings = repo({"calc.py": MODULE, "tests/test_calc.py": TEST}, {"tests/test_calc.py": None})
+    assert {f.rule for f in findings} == {RULE}
+    assert {f.severity.value for f in findings} == {"warning"}
+    assert any("test_combine" in f.message for f in findings)
+
+
+def test_deleted_shim_whose_header_names_a_living_successor_is_info(repo) -> None:
+    shim = '"""moved to tests/test_calc.py"""\n' + TEST.replace("test_", "test_legacy_")
+    findings = repo(
+        {"calc.py": MODULE, "tests/test_calc.py": "def test_kept():\n    pass\n", "tests/test_calc_legacy.py": shim},
+        {"tests/test_calc_legacy.py": None},
+    )
+    assert findings and {f.severity.value for f in findings} == {"info"}
+    assert all("header points at tests/test_calc.py" in f.message for f in findings)
+
+
+def test_deleted_file_whose_header_names_a_missing_path_stays_a_warning(repo) -> None:
+    shim = '"""moved to tests/test_nowhere.py"""\n' + TEST
+    findings = repo({"calc.py": MODULE, "tests/test_calc.py": shim}, {"tests/test_calc.py": None})
+    assert findings and {f.severity.value for f in findings} == {"warning"}
+
+
+def test_removed_test_text_of_the_commit_never_changes_the_level(repo) -> None:
+    """The author writes the commit message, so "remove obsolete test" must not hide a real removal (round 101)."""
+    findings = repo({"calc.py": MODULE, "tests/test_calc.py": TEST}, {"tests/test_calc.py": TEST.split("def test_other")[0]})
+    assert {f.severity.value for f in findings} == {"warning"}

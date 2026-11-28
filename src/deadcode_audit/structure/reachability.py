@@ -219,20 +219,8 @@ def classify_unresolved(
     return ("advisory", _ADVISORY_UNRESOLVED)
 
 
-def runtime_consumer_check(paths: list[Path]) -> int:
-    """Block on changed public symbols with no consumer; advise on collision/dynamic/decorated suspects."""
-    changed_runtime_paths = [path for path in paths if layout.is_runtime_python_path(path)]
-    if not changed_runtime_paths:
-        print("No changed src runtime files for consumer check")
-        return 0
-
-    definitions: list[PublicSymbolDefinition] = []
-    for path in changed_runtime_paths:
-        definitions.extend(public_symbol_definitions(path))
-    if not definitions:
-        print("No changed public symbols for consumer check")
-        return 0
-
+def _classify_unconsumed(definitions: list[PublicSymbolDefinition]) -> tuple[list[PublicSymbolDefinition], list[tuple[PublicSymbolDefinition, str]]]:
+    """Split changed public symbols with no resolved consumer into ``(blocking, advisory-with-reason)``."""
     # Blocking floor: name appears nowhere else in runtime code (incl. strings/comments).
     symbols = sorted({definition.symbol for definition in definitions})
     grep_references = {symbol: _runtime_reference_locations(symbol) for symbol in symbols}
@@ -272,24 +260,46 @@ def runtime_consumer_check(paths: list[Path]) -> int:
             if reason is None:  # advisory verdicts always carry a reason (an assert would vanish under -O)
                 raise RuntimeError(f"advisory verdict without a reason for {definition.symbol}")
             advisory.append((definition, reason))
+    return blocking, advisory
 
-    if advisory:
-        # Rank by deadness confidence (highest first), then file/line, so the actionable
-        # product-dead candidates surface at the top instead of being buried under framework noise.
-        advisory.sort(
-            key=lambda item: (
-                ADVISORY_RANK.get(item[1], 99),
-                item[0].file_path.as_posix(),
-                item[0].line,
-            )
+
+def _print_advisory(advisory: list[tuple[PublicSymbolDefinition, str]]) -> None:
+    if not advisory:
+        return
+    # Rank by deadness confidence (highest first), then file/line, so the actionable
+    # product-dead candidates surface at the top instead of being buried under framework noise.
+    advisory.sort(
+        key=lambda item: (
+            ADVISORY_RANK.get(item[1], 99),
+            item[0].file_path.as_posix(),
+            item[0].line,
         )
-        by_class = Counter(reason for _definition, reason in advisory)
-        print(f"[advisory, non-blocking] {len(advisory)} changed public symbol(s) with no RESOLVED consumer:")
-        for reason in sorted(by_class, key=lambda r: ADVISORY_RANK.get(r, 99)):
-            print(f"  [{by_class[reason]:>3}] {ADVISORY_LABEL.get(reason, reason)}")
-        for definition, reason in advisory:
-            print(f"  {definition.file_path.as_posix()}:{definition.line} {definition.symbol} -> {reason}")
-        print("  -> ranked by deadness confidence; the test-only-reachable group is the one to act on first")
+    )
+    by_class = Counter(reason for _definition, reason in advisory)
+    print(f"[advisory, non-blocking] {len(advisory)} changed public symbol(s) with no RESOLVED consumer:")
+    for reason in sorted(by_class, key=lambda r: ADVISORY_RANK.get(r, 99)):
+        print(f"  [{by_class[reason]:>3}] {ADVISORY_LABEL.get(reason, reason)}")
+    for definition, reason in advisory:
+        print(f"  {definition.file_path.as_posix()}:{definition.line} {definition.symbol} -> {reason}")
+    print("  -> ranked by deadness confidence; the test-only-reachable group is the one to act on first")
+
+
+def runtime_consumer_check(paths: list[Path]) -> int:
+    """Block on changed public symbols with no consumer; advise on collision/dynamic/decorated suspects."""
+    changed_runtime_paths = [path for path in paths if layout.is_runtime_python_path(path)]
+    if not changed_runtime_paths:
+        print("No changed src runtime files for consumer check")
+        return 0
+
+    definitions: list[PublicSymbolDefinition] = []
+    for path in changed_runtime_paths:
+        definitions.extend(public_symbol_definitions(path))
+    if not definitions:
+        print("No changed public symbols for consumer check")
+        return 0
+
+    blocking, advisory = _classify_unconsumed(definitions)
+    _print_advisory(advisory)
 
     if blocking:
         print("Runtime consumer check failed (no consumer anywhere for these public symbols):")

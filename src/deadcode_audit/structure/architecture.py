@@ -37,7 +37,7 @@ from deadcode_audit.diagnostic import (
     Severity,
     diagnostic_from_spec,
 )
-from deadcode_audit.framework import FileContext, safe_parse
+from deadcode_audit.framework import FileContext, decorator_names, safe_parse
 from deadcode_audit.structure.resolver import (
     ModuleFacts,
     build_reference_index,
@@ -95,20 +95,9 @@ class _Module:
     items: tuple[_Item, ...]
 
 
-def _decorator_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    names: set[str] = set()
-    for decorator in node.decorator_list:
-        target = decorator.func if isinstance(decorator, ast.Call) else decorator
-        if isinstance(target, ast.Name):
-            names.add(target.id)
-        elif isinstance(target, ast.Attribute):
-            names.add(target.attr)
-    return names
-
-
 def _is_working(node: ast.FunctionDef | ast.AsyncFunctionDef, thin_lines: set[int]) -> bool:
     dunder = node.name.startswith("__") and node.name.endswith("__")
-    return not (dunder or node.lineno in thin_lines or _EXCLUDED_DECORATORS & _decorator_names(node))
+    return not (dunder or node.lineno in thin_lines or _EXCLUDED_DECORATORS & decorator_names(node))
 
 
 def _imported_from_repo(fact: ModuleFacts, name: str, known: set[str]) -> bool:
@@ -197,8 +186,8 @@ def _lists(
     return groups
 
 
-def shallow_module_diagnostics(files: list[Path]) -> list[Diagnostic]:
-    """One advisory warning per shallow unit whose report location is among ``files`` (whole-tree judgement)."""
+def _read_corpus() -> tuple[list, list[_Module], dict]:
+    """Module facts, parsed modules and the reference index of the whole runtime corpus."""
     sources = {path: layout.read_text(path) for path in runtime_corpus_files()}
     trees = {path: safe_parse(text) for path, text in sources.items()}
     by_path = {path: collect_module_facts(text, path, trees[path]) for path, text in sources.items()}
@@ -209,13 +198,41 @@ def shallow_module_diagnostics(files: list[Path]) -> list[Diagnostic]:
         for path, text in sources.items()
         if (tree := trees[path]) and (m := _read_module(path, text, tree, by_path[path], known)).dotted
     ]
-    index = build_reference_index(facts)
+    return facts, modules, build_reference_index(facts)
 
-    def referenced_outside(module: _Module, item: _Item, unit: str) -> bool:
-        if item.kind == "method" or item.name.startswith("_"):
-            return False
-        return any(not _inside(dotted, unit) for dotted in index.get((module.dotted, item.name), ()))
 
+def _referenced_outside(index: dict, module: _Module, item: _Item, unit: str) -> bool:
+    if item.kind == "method" or item.name.startswith("_"):
+        return False
+    return any(not _inside(dotted, unit) for dotted in index.get((module.dotted, item.name), ()))
+
+
+def _shallow_diagnostic(unit: str, members: list[_Module], path: Path, *, kind: str, facts_by_dotted: dict, index: dict) -> Diagnostic | None:
+    total = sum(len(m.items) for m in members)
+    shown = [(m, item) for m in members for item in m.items if _referenced_outside(index, m, item, unit)]
+    hidden = total - len(shown)
+    if len(shown) <= SHOWN_LIMIT or hidden > len(shown) * BREAK_EVEN:
+        return None
+    groups = _lists(shown, members, facts_by_dotted)
+    longest = max(groups.values(), key=len)
+    if len(groups) <= LISTS_LIMIT and len(longest) <= LIST_LENGTH_LIMIT:
+        return None
+    return diagnostic_from_spec(
+        SHALLOW_MODULE_RULE,
+        file_path=path.as_posix(),
+        line=1,
+        message=(
+            f"{kind} '{unit}' exposes {len(shown)} of {total} working items to outside code "
+            f"({hidden} hidden) in {len(groups)} list(s), longest {len(longest)}"
+        ),
+        detail=f"shown: {capped([item.name for _m, item in shown], NOTES_LIMIT)}",
+    )
+
+
+def shallow_module_diagnostics(files: list[Path]) -> list[Diagnostic]:
+    """One advisory warning per shallow unit whose report location is among ``files`` (whole-tree judgement)."""
+    facts, modules, index = _read_corpus()
+    facts_by_dotted = {f.dotted: f for f in facts}
     report_path = {m.dotted: m.path for m in modules}
     scanned = set(files)
     units = _units(modules)
@@ -225,28 +242,12 @@ def shallow_module_diagnostics(files: list[Path]) -> list[Diagnostic]:
     for unit, members in units.items():
         if report_path[unit] not in scanned or (unit in packages and _item_set(members) in module_items):
             continue  # not scanned, or a facade package that adds nothing over its sole module
-        total = sum(len(m.items) for m in members)
-        shown = [(m, item) for m in members for item in m.items if referenced_outside(m, item, unit)]
-        hidden = total - len(shown)
-        if len(shown) <= SHOWN_LIMIT or hidden > len(shown) * BREAK_EVEN:
-            continue
-        groups = _lists(shown, members, {f.dotted: f for f in facts})
-        longest = max(groups.values(), key=len)
-        if len(groups) <= LISTS_LIMIT and len(longest) <= LIST_LENGTH_LIMIT:
-            continue
-        kind = "package" if unit in packages else "module"
-        diagnostics.append(
-            diagnostic_from_spec(
-                SHALLOW_MODULE_RULE,
-                file_path=report_path[unit].as_posix(),
-                line=1,
-                message=(
-                    f"{kind} '{unit}' exposes {len(shown)} of {total} working items to outside code "
-                    f"({hidden} hidden) in {len(groups)} list(s), longest {len(longest)}"
-                ),
-                detail=f"shown: {capped([item.name for _m, item in shown], NOTES_LIMIT)}",
-            )
+        found = _shallow_diagnostic(
+            unit, members, report_path[unit], kind="package" if unit in packages else "module",
+            facts_by_dotted=facts_by_dotted, index=index,
         )
+        if found is not None:
+            diagnostics.append(found)
     return sorted(diagnostics, key=lambda d: (d.file_path, d.line))
 
 

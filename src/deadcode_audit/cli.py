@@ -43,19 +43,12 @@ def _cmd_changed_python_files(args: argparse.Namespace) -> int:
 
 
 def _cmd_mypy_targets(args: argparse.Namespace) -> int:
-    return _print_paths(
-        mutation.build_mypy_targets(diffscope.changed_python_files(args.compare_branch)),
-        null_terminated=args.null,
-    )
+    return _print_paths(mutation.build_mypy_targets(diffscope.changed_python_files(args.compare_branch)), null_terminated=args.null)
 
 
 def _cmd_mutation_targets(args: argparse.Namespace) -> int:
-    return _print_paths(
-        mutation.build_mutation_targets(
-            diffscope.changed_python_files(args.compare_branch), compare_branch=args.compare_branch
-        ),
-        null_terminated=args.null,
-    )
+    targets = mutation.build_mutation_targets(diffscope.changed_python_files(args.compare_branch), compare_branch=args.compare_branch)
+    return _print_paths(targets, null_terminated=args.null)
 
 
 def _cmd_run_mutmut_changed(args: argparse.Namespace) -> int:
@@ -350,7 +343,7 @@ def _add_scan_commands(subparsers: Any) -> None:
     trend_parser.add_argument("--limit", type=int, default=20, help="Max records to show (0 = all)")
 
 
-def _add_audit_commands(subparsers: Any) -> None:
+def _add_growth_command(subparsers: Any) -> None:
     growth_parser = subparsers.add_parser("growth", help="Size/churn facts between commits, without a bloat threshold")
     growth_parser.add_argument("--base", help="Exact base commit (not the merge base); with --hotspots, omit for the whole history of --head")
     growth_parser.add_argument("--head", default="HEAD", help="Exact head commit (default: HEAD)")
@@ -359,6 +352,8 @@ def _add_audit_commands(subparsers: Any) -> None:
     growth_parser.add_argument("--hotspots", action="store_true", help="Rank non-test .py/.js/.jsx files by commits x lines x max complexity (ruff C901; Oxlint complexity for JS) and name each file's most complex function, over BASE..HEAD or all history")
     growth_parser.add_argument("--top", type=int, default=15, help="With --hotspots: keep the top N files (<= 0 = all)")
 
+
+def _add_overlaps_command(subparsers: Any) -> None:
     # On-demand, advisory: full all-pairs semantic overlap audit (whole tree, NOT diff-scoped).
     overlaps_parser = subparsers.add_parser(
         "overlaps",
@@ -381,6 +376,11 @@ def _add_audit_commands(subparsers: Any) -> None:
     )
     overlaps_parser.add_argument("--all", action="store_true", help="Also list demoted pairs (bodies that touch SQL/HTTP/argparse/await; JS/TS pass 1), tagged with the reason")
     overlaps_parser.add_argument("--json", action="store_true", help="JSON output")
+
+
+def _add_audit_commands(subparsers: Any) -> None:
+    _add_growth_command(subparsers)
+    _add_overlaps_command(subparsers)
 
     # On-demand, advisory: whole-tree dead-symbol reachability scan (every runtime public symbol, NOT diff-scoped).
     reachability_scan_parser = subparsers.add_parser(

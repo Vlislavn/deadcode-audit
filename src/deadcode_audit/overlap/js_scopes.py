@@ -113,55 +113,45 @@ class _Scope:
         return scope
 
 
+_VALUE_FIELD = {"pair_pattern": "value", "assignment_pattern": "left", "object_assignment_pattern": "left"}
+
+
 def _pattern_identifiers(node):
     """Yield binding identifiers, not property keys or computed-key expressions."""
     if node.type in {"identifier", "shorthand_property_identifier_pattern"}:
         yield node
         return
-    if node.type == "pair_pattern":
-        value = node.child_by_field_name("value")
-        if value is not None:
-            yield from _pattern_identifiers(value)
+    field = _VALUE_FIELD.get(node.type)
+    if field is not None:
+        target = node.child_by_field_name(field)
+        if target is not None:
+            yield from _pattern_identifiers(target)
+            return
+        if node.type != "object_assignment_pattern":
+            return
+    elif node.type not in _PATTERN_TYPES:
         return
-    if node.type == "assignment_pattern":
-        left = node.child_by_field_name("left")
-        if left is not None:
-            yield from _pattern_identifiers(left)
-        return
-    if node.type == "object_assignment_pattern":
-        left = node.child_by_field_name("left")
-        if left is not None:
-            yield from _pattern_identifiers(left)
-        else:
-            for child in node.named_children:
-                if child.type in _PATTERN_TYPES:
-                    yield from _pattern_identifiers(child)
-        return
-    if node.type in _PATTERN_TYPES:
-        for child in node.named_children:
-            if child.type in _PATTERN_TYPES:
-                yield from _pattern_identifiers(child)
+    for child in node.named_children:
+        if child.type in _PATTERN_TYPES:
+            yield from _pattern_identifiers(child)
+
+
+def _wrapped_pattern(wrapper):
+    pattern = wrapper.child_by_field_name("pattern")
+    if pattern is not None:
+        return pattern
+    return next((item for item in wrapper.named_children if item.type in _PATTERN_TYPES), None)
 
 
 def _parameter_patterns(function_node):
     parameters = function_node.child_by_field_name("parameters")
-    if parameters is not None:
-        for child in parameters.named_children:
-            if child.type in _PARAMETER_WRAPPER_TYPES:
-                pattern = child.child_by_field_name("pattern")
-                if pattern is None:
-                    pattern = next(
-                        (
-                            item
-                            for item in child.named_children
-                            if item.type in _PATTERN_TYPES
-                        ),
-                        None,
-                    )
-                if pattern is not None:
-                    yield pattern
-            elif child.type in _PATTERN_TYPES:
-                yield child
+    for child in parameters.named_children if parameters is not None else ():
+        if child.type in _PARAMETER_WRAPPER_TYPES:
+            pattern = _wrapped_pattern(child)
+            if pattern is not None:
+                yield pattern
+        elif child.type in _PATTERN_TYPES:
+            yield child
     parameter = function_node.child_by_field_name("parameter")
     if parameter is not None and parameter.type in _PATTERN_TYPES:
         yield parameter
@@ -176,17 +166,18 @@ def binding_label(pattern, buffer: bytes) -> str | None:
     return ",".join(names) if names else None
 
 
-def _build_scopes(function_node, buffer: bytes):
+def _assign_scopes(function_node):
+    """Open a scope per function, static block and lexical block; return them and the node -> scope maps."""
     root_scope = _Scope("function", None)
     scopes = [root_scope]
     scope_for_node: dict[tuple[int, int, str], _Scope] = {}
-    function_scopes: dict[tuple[int, int, str], _Scope] = {}
+    function_scopes: dict[tuple[int, int, str], _Scope] = {node_key(function_node): root_scope}
 
     def visit(node, scope: _Scope, is_root: bool = False):
         if not is_root and node.type in FUNCTION_TYPES:
             scope = _Scope("function", scope)
-            scopes.append(scope)
             function_scopes[node_key(node)] = scope
+            scopes.append(scope)
         elif not is_root and node.type == "class_static_block":
             scope = _Scope("static", scope)
             scopes.append(scope)
@@ -197,66 +188,64 @@ def _build_scopes(function_node, buffer: bytes):
         for child in node.children:
             visit(child, scope)
 
-    function_scopes[node_key(function_node)] = root_scope
     visit(function_node, root_scope, is_root=True)
+    return scopes, scope_for_node, function_scopes
 
-    def add_binding(identifier, scope: _Scope) -> None:
-        name = source_text(buffer, identifier)
-        scope.candidates.append((identifier.start_byte, name, node_key(identifier)))
-        scope_for_node[node_key(identifier)] = scope
 
+def _function_targets(node, function_node, function_scopes):
+    function_scope = function_scopes[node_key(node)]
+    targets = []
+    name_node = node.child_by_field_name("name")
+    if name_node is not None and node.type in (_DECLARATION_FUNCTION_TYPES | {"function_expression", "generator_function"}):
+        declared_outside = node is not function_node and node.type in _DECLARATION_FUNCTION_TYPES
+        targets.append(([name_node], function_scope.parent or function_scope if declared_outside else function_scope))
+    parameters = [identifier for pattern in _parameter_patterns(node) for identifier in _pattern_identifiers(pattern)]
+    targets.append((parameters, function_scope))
+    return targets
+
+
+def _class_targets(node, node_scope, scope_for_node):
+    name_node = node.child_by_field_name("name")
+    if name_node is None:
+        return []
+    body = node.child_by_field_name("body")
+    scope = scope_for_node[node_key(body)] if node.type == "class" and body is not None else node_scope
+    return [([name_node], scope)]
+
+
+def _declarator_targets(node, node_scope):
+    pattern = node.child_by_field_name("name")
+    if pattern is None:
+        return []
+    declaration = node.parent
+    is_var = declaration is not None and declaration.type == "variable_declaration"
+    return [(list(_pattern_identifiers(pattern)), node_scope.var_scope if is_var else node_scope)]
+
+
+def _binding_targets(node, node_scope, function_node, scope_for_node, function_scopes):
+    """``(identifiers, scope)`` pairs the node declares: functions, parameters, classes, catch and variables."""
+    if node.type in FUNCTION_TYPES:
+        return _function_targets(node, function_node, function_scopes)
+    if node.type in {"class_declaration", "class"}:
+        return _class_targets(node, node_scope, scope_for_node)
+    if node.type == "catch_clause":
+        parameter = node.child_by_field_name("parameter")
+        return [(list(_pattern_identifiers(parameter)), node_scope)] if parameter is not None else []
+    if node.type == "variable_declarator":
+        return _declarator_targets(node, node_scope)
+    return []
+
+
+def _build_scopes(function_node, buffer: bytes):
+    scopes, scope_for_node, function_scopes = _assign_scopes(function_node)
     pending = [function_node]
     while pending:
         node = pending.pop()
         node_scope = scope_for_node[node_key(node)]
-
-        if node.type in FUNCTION_TYPES:
-            function_scope = function_scopes[node_key(node)]
-            name_node = node.child_by_field_name("name")
-            if name_node is not None and node.type in (
-                _DECLARATION_FUNCTION_TYPES
-                | {"function_expression", "generator_function"}
-            ):
-                if (
-                    node is function_node
-                    or node.type not in _DECLARATION_FUNCTION_TYPES
-                ):
-                    add_binding(name_node, function_scope)
-                else:
-                    add_binding(name_node, function_scope.parent or function_scope)
-            for pattern in _parameter_patterns(node):
-                for identifier in _pattern_identifiers(pattern):
-                    add_binding(identifier, function_scope)
-
-        elif node.type in {"class_declaration", "class"}:
-            name_node = node.child_by_field_name("name")
-            if name_node is not None:
-                binding_scope = node_scope
-                body = node.child_by_field_name("body")
-                if node.type == "class" and body is not None:
-                    binding_scope = scope_for_node[node_key(body)]
-                add_binding(name_node, binding_scope)
-
-        elif node.type == "catch_clause":
-            parameter = node.child_by_field_name("parameter")
-            if parameter is not None:
-                for identifier in _pattern_identifiers(parameter):
-                    add_binding(identifier, node_scope)
-
-        elif node.type == "variable_declarator":
-            pattern = node.child_by_field_name("name")
-            if pattern is not None:
-                declaration = node.parent
-                if (
-                    declaration is not None
-                    and declaration.type == "variable_declaration"
-                ):
-                    target_scope = node_scope.var_scope
-                else:
-                    target_scope = node_scope
-                for identifier in _pattern_identifiers(pattern):
-                    add_binding(identifier, target_scope)
-
+        for identifiers, scope in _binding_targets(node, node_scope, function_node, scope_for_node, function_scopes):
+            for identifier in identifiers:
+                scope.candidates.append((identifier.start_byte, source_text(buffer, identifier), node_key(identifier)))
+                scope_for_node[node_key(identifier)] = scope
         pending.extend(reversed(node.children))
 
     next_placeholder = 0
@@ -306,6 +295,33 @@ def _literal_token(node, buffer: bytes) -> str:
     return _LITERAL_TYPES[node.type]
 
 
+def _leaf_tokens(node, buffer: bytes, scope_for_node) -> list[str]:
+    """Tokens of a childless node: locals become placeholders, free names keep their text."""
+    name = source_text(buffer, node)
+    if node.type == "identifier":
+        local = _resolve_local(node, scope_for_node)
+        return [local if local is not None else f"#{name}"]
+    if node.type in {"property_identifier", "private_property_identifier"}:
+        return [f".{name}"]
+    if node.type in {"shorthand_property_identifier_pattern", "shorthand_property_identifier"}:
+        return [f".{name}", _resolve_local(node, scope_for_node) or f"#{name}"]
+    if node.type in _LITERAL_TYPES:
+        return [_literal_token(node, buffer)]
+    if node.type == "jsx_identifier":
+        return [f"#jsx:{name}"]
+    return ["#undefined" if node.type == "undefined" else node.type]
+
+
+def _mode_tokens(function_node) -> list[str]:
+    tokens = []
+    if any(child.type == "async" for child in function_node.children):
+        tokens.append("MODE:async")
+    generator_type = function_node.type in {"generator_function", "generator_function_declaration"}
+    if generator_type or any(child.type == "*" for child in function_node.children):
+        tokens.append("MODE:generator")
+    return tokens
+
+
 def runtime_body_tokens(function_node, buffer: bytes, sizes: dict | None = None) -> tuple[str, ...]:
     body = function_node.child_by_field_name("body")
     if body is None:
@@ -314,16 +330,10 @@ def runtime_body_tokens(function_node, buffer: bytes, sizes: dict | None = None)
     tokens: list[str] = []
 
     def emit(node) -> None:
-        if node.type == "comment" or node.type.endswith("_comment"):
-            return
-        if node.type in _TYPE_ONLY_TYPES:
+        if node.type == "comment" or node.type.endswith("_comment") or node.type in _TYPE_ONLY_TYPES:
             return
         if node.type in TRANSPARENT_EXPRESSION_TYPES:
-            named = [
-                child
-                for child in node.named_children
-                if child.type not in _TYPE_ONLY_TYPES
-            ]
+            named = [child for child in node.named_children if child.type not in _TYPE_ONLY_TYPES]
             if named:
                 emit(named[0] if node.type != "type_assertion" else named[-1])
             return
@@ -332,32 +342,10 @@ def runtime_body_tokens(function_node, buffer: bytes, sizes: dict | None = None)
                 if child.type not in _TYPE_ONLY_TYPES:
                     emit(child)
             return
-
         start = len(tokens)
         tokens.append(f"({node.type}")
         if node.child_count == 0:
-            if node.type == "identifier":
-                local = _resolve_local(node, scope_for_node)
-                tokens.append(
-                    local if local is not None else f"#{source_text(buffer, node)}"
-                )
-            elif node.type in {"property_identifier", "private_property_identifier"}:
-                tokens.append(f".{source_text(buffer, node)}")
-            elif node.type in {
-                "shorthand_property_identifier_pattern",
-                "shorthand_property_identifier",
-            }:
-                local = _resolve_local(node, scope_for_node)
-                value = local or f"#{source_text(buffer, node)}"
-                tokens.extend((f".{source_text(buffer, node)}", value))
-            elif node.type in _LITERAL_TYPES:
-                tokens.append(_literal_token(node, buffer))
-            elif node.type == "jsx_identifier":
-                tokens.append(f"#jsx:{source_text(buffer, node)}")
-            elif node.type == "undefined":
-                tokens.append("#undefined")
-            else:
-                tokens.append(node.type)
+            tokens.extend(_leaf_tokens(node, buffer, scope_for_node))
         else:
             for child in node.children:
                 emit(child)
@@ -365,14 +353,6 @@ def runtime_body_tokens(function_node, buffer: bytes, sizes: dict | None = None)
         if sizes is not None:
             sizes[node_key(node)] = len(tokens) - start
 
-    mode_tokens = []
-    if any(child.type == "async" for child in function_node.children):
-        mode_tokens.append("MODE:async")
-    if function_node.type in {
-        "generator_function",
-        "generator_function_declaration",
-    } or any(child.type == "*" for child in function_node.children):
-        mode_tokens.append("MODE:generator")
-    tokens.extend(mode_tokens)
+    tokens.extend(_mode_tokens(function_node))
     emit(body)
     return tuple(tokens)

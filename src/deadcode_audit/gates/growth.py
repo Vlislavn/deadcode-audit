@@ -138,6 +138,20 @@ def _oxlint() -> str | None:
         return None
 
 
+def _complexity_items(config: Path, executable: str, batch: list[str]) -> list[tuple[dict, re.Match[str]]]:
+    """Oxlint ``complexity`` diagnostics of one batch with their parsed message; other diagnostics are skipped."""
+    args = ["--config", str(config), "--disable-nested-config", "--no-ignore", "--threads", "2", "--format", "json", "--", *batch]
+    done = javascript._run(executable, args)
+    if done.returncode > 1:
+        raise RuntimeError(f"oxlint failed with exit code {done.returncode}")
+    items = []
+    for item in json.loads(done.stdout)["diagnostics"]:
+        match = item["code"] == "eslint(complexity)" and _OXLINT_MESSAGE.match(item["message"])
+        if match:  # anything else (e.g. a parse error) leaves that file without a complexity
+            items.append((item, match))
+    return items
+
+
 def _worst_js_functions(paths: list[str], executable: str) -> dict[str, tuple[str, int, int | None]]:
     """Per-file most complex function ``(name, complexity, lines)`` from Oxlint's ``complexity`` rule at max 1."""
     root = layout.REPO_ROOT.resolve()
@@ -147,14 +161,7 @@ def _worst_js_functions(paths: list[str], executable: str) -> dict[str, tuple[st
         config = Path(temporary) / "oxlint.json"
         config.write_text(_OXLINT_CONFIG, encoding="utf-8")
         for start in range(0, len(paths), javascript.BATCH_FILES):
-            args = ["--config", str(config), "--disable-nested-config", "--no-ignore", "--threads", "2", "--format", "json", "--", *paths[start:start + javascript.BATCH_FILES]]
-            done = javascript._run(executable, args)
-            if done.returncode > 1:
-                raise RuntimeError(f"oxlint failed with exit code {done.returncode}")
-            for item in json.loads(done.stdout)["diagnostics"]:
-                match = item["code"] == "eslint(complexity)" and _OXLINT_MESSAGE.match(item["message"])
-                if not match:
-                    continue  # e.g. a parse error: that file keeps no complexity
+            for item, match in _complexity_items(config, executable, paths[start:start + javascript.BATCH_FILES]):
                 key = (root / item["filename"]).resolve().relative_to(root).as_posix()
                 span = item["labels"][0]["span"]
                 source = sources.setdefault(key, (root / key).read_bytes())

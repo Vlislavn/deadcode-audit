@@ -73,6 +73,51 @@ def capped(items: list[str], limit: int) -> str:
     return ", ".join(items[:limit]) + (f", +{len(items) - limit} more" if len(items) > limit else "")
 
 
+def _dunder_all_names(node: ast.stmt) -> set[str]:
+    """String entries of an ``__all__ = [...]`` assignment (empty for any other statement)."""
+    if not (
+        isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
+        and isinstance(node.value, (ast.List, ast.Tuple, ast.Set))
+    ):
+        return set()
+    return {elt.value for elt in node.value.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)}
+
+
+def _top_level(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """Public ``def``/``class`` names and ``__all__`` entries of a module body."""
+    public_defs: set[str] = set()
+    dunder_all: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not node.name.startswith("_"):
+            public_defs.add(node.name)
+        dunder_all |= _dunder_all_names(node)
+    return public_defs, dunder_all
+
+
+def _walk_imports_and_uses(tree: ast.Module, dotted: str, is_package: bool):
+    """``from`` imports, star sources, plain imports and the Name/Attribute uses anywhere in the module."""
+    from_imports: list[tuple[str, str, str]] = []
+    star_from: set[str] = set()
+    plain_imports: list[tuple[str, str]] = []
+    used_names: set[str] = set()
+    used_attrs: set[tuple[str, str]] = set()
+    for sub in ast.walk(tree):
+        if isinstance(sub, ast.ImportFrom):
+            target = _resolve_relative(dotted, is_package, sub.level, sub.module)
+            if target is None:
+                continue
+            star_from.update(target for alias in sub.names if alias.name == "*")
+            from_imports.extend((target, alias.name, alias.asname or alias.name) for alias in sub.names if alias.name != "*")
+        elif isinstance(sub, ast.Import):
+            plain_imports.extend((alias.name, alias.asname or alias.name.split(".")[0]) for alias in sub.names)
+        elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+            used_names.add(sub.id)
+        elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name):
+            used_attrs.add((sub.value.id, sub.attr))
+    return from_imports, star_from, plain_imports, used_names, used_attrs
+
+
 def collect_module_facts(source: str, path: Path, tree: ast.Module | None = None) -> ModuleFacts:
     """Extract import edges, name/attribute uses, ``__all__`` and public defs (reusing ``tree`` if given)."""
     dotted = module_dotted_name(path)
@@ -84,43 +129,8 @@ def collect_module_facts(source: str, path: Path, tree: ast.Module | None = None
         print(f"warning: {path.as_posix()} does not parse; treating as no imports/uses", file=sys.stderr)
         return ModuleFacts(dotted=dotted or "", is_package=is_package)
 
-    from_imports: list[tuple[str, str, str]] = []
-    star_from: set[str] = set()
-    plain_imports: list[tuple[str, str]] = []
-    used_names: set[str] = set()
-    used_attrs: set[tuple[str, str]] = set()
-    dunder_all: set[str] = set()
-    public_defs: set[str] = set()
-
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not node.name.startswith("_"):
-            public_defs.add(node.name)
-        if (
-            isinstance(node, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
-            and isinstance(node.value, (ast.List, ast.Tuple, ast.Set))
-        ):
-            dunder_all.update(
-                elt.value for elt in node.value.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-            )
-
-    for sub in ast.walk(tree):
-        if isinstance(sub, ast.ImportFrom):
-            target = _resolve_relative(dotted or "", is_package, sub.level, sub.module)
-            if target is None:
-                continue
-            for alias in sub.names:
-                if alias.name == "*":
-                    star_from.add(target)
-                else:
-                    from_imports.append((target, alias.name, alias.asname or alias.name))
-        elif isinstance(sub, ast.Import):
-            for alias in sub.names:
-                plain_imports.append((alias.name, alias.asname or alias.name.split(".")[0]))
-        elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-            used_names.add(sub.id)
-        elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name):
-            used_attrs.add((sub.value.id, sub.attr))
+    public_defs, dunder_all = _top_level(tree)
+    from_imports, star_from, plain_imports, used_names, used_attrs = _walk_imports_and_uses(tree, dotted or "", is_package)
 
     return ModuleFacts(
         dotted=dotted or "",
