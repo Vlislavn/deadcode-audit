@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -35,6 +36,7 @@ from deadcode_audit.diagnostic import (
     Severity,
     diagnostic_from_spec,
 )
+from deadcode_audit.structure.resolver import collect_module_facts
 
 if TYPE_CHECKING:
     from deadcode_audit.framework import FileContext
@@ -248,9 +250,23 @@ def _successor(compare_branch: str, path: Path) -> str | None:
 
 
 def _deleted_with_source(compare_branch: str, path: Path, sources: list[Path]) -> bool:
-    """Whether the deleted test file names a program the same diff deleted: they went together, nothing is left unchecked."""
+    """Whether every program the deleted test file names is deleted by the same diff: they went together.
+
+    A program is named by its path or by an import; a bare word proves nothing (``subprocess.run`` is not ``run.py``).
+    One named program that is still there is enough to keep the finding.
+    """
     base = diffscope.git_output("show", f"{diffscope.merge_base(compare_branch)}:{path.as_posix()}")
-    return any(re.search(rf"\b{re.escape(source.stem)}\b", base) for source in sources if source.stem != "__init__")
+    facts = collect_module_facts(base, path)
+    imported = facts.star_from | {module for module, *_ in (*facts.plain_imports, *facts.from_imports)} | {f"{module}.{name}" for module, name, _ in facts.from_imports}
+    named = {pointer.removesuffix(".py") for pointer in _POINTER.findall(base)}
+    named |= {module.replace(".", "/") for module in imported if module.split(".")[0] not in sys.stdlib_module_names}
+    if not _any_named(named, sources):
+        return False
+    return not _any_named(named, [p for line in diffscope.git_lines("ls-files", "--", "*.py") if not layout.is_test_path(p := Path(line))])
+
+
+def _any_named(names: set[str], files: list[Path]) -> bool:
+    return any(f"/{file.with_suffix('').as_posix()}".endswith(f"/{name}") for file in files for name in names)
 
 
 def diagnostics(compare_branch: str | None, *, worktree: bool = False) -> list[Diagnostic]:

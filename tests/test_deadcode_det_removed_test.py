@@ -91,6 +91,19 @@ def test_test_file_deleted_as_a_whole_while_its_code_lives_is_reported(repo) -> 
     assert any("test_combine" in f.message for f in findings)
 
 
+def test_test_file_deleted_with_the_program_it_names_is_not_reported(repo) -> None:
+    by_import = {"lib/calc.py": MODULE, "other.py": MODULE, "tests/test_calc.py": TEST}
+    assert repo(by_import, {"lib/calc.py": None, "tests/test_calc.py": None}) == []
+
+
+@pytest.mark.parametrize("unrelated", ["tools/run.py", "old/calc.py", "second.py"])
+def test_a_test_of_a_living_program_is_reported_whatever_else_the_diff_deletes(repo, unrelated: str) -> None:
+    """``subprocess.run`` does not name ``run.py``; ``calc`` still lives; the test names ``second.py`` and ``calc.py``, one is left."""
+    test = "import subprocess\nimport second\n" + TEST + "\n\ndef test_cli():\n    assert subprocess.run(['x']) and combine(1, 2)\n"
+    findings = repo({"calc.py": MODULE, unrelated: "x = 1\n", "tests/test_calc.py": test}, {unrelated: None, "tests/test_calc.py": None})
+    assert any("test_combine" in f.message for f in findings)
+
+
 def test_deleted_shim_whose_header_names_a_living_successor_is_info(repo) -> None:
     shim = '"""moved to tests/test_calc.py"""\n' + TEST.replace("test_", "test_legacy_")
     findings = repo(
