@@ -68,8 +68,8 @@ The first real source-only run examined49Obsidian JS files, not a personal vault
 0errors (39unused-binding findings and22empty blocks), aggregate score23. Those are rule candidates,
 not61confirmed defects or a calibrated quality number. No source was fixed to improve the score.
 Python-only static reports before/after are byte-identical on the same16-file source cohort.
-Final validation records exact source/command receipts in the local integration artifacts. Linux CI is configured to install the pinned backend;
-no remote CI execution or Windows-backend support is asserted without its own receipt.
+Final validation records exact source/command receipts in the local integration artifacts. There is no hosted CI: Linux and
+Windows-backend support is not asserted without its own receipt.
 
 ## Shared function embeddings
 
