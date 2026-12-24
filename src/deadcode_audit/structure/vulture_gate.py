@@ -102,6 +102,8 @@ def _run_vulture(min_confidence: int) -> str:
     )
     # Vulture exits 0 (no dead code) or 3 (dead code found); anything else is a tool error.
     if completed.returncode not in (0, 3):
+        if "No module named vulture" in completed.stderr:
+            raise RuntimeError("Vulture is not installed; install the vulture extra (deadcode-audit[vulture])")
         raise RuntimeError(f"Vulture failed (exit {completed.returncode}): {completed.stderr.strip()}")
     # On 0/3 a per-file parse/read error (e.g. invalid syntax) still lands on stderr while the
     # exit code reflects the dead-code result. Surface it so silently-skipped files stay visible

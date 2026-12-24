@@ -4,6 +4,8 @@
 
 ### Added
 
+- `reachability/unread-result` (info) in `scan`: a function returns several values and the repository has no reader for one of them. Names the place, not the lines; with `--changed`, only places the change added. Costs no points. What it misses and how it was measured: [docs/UNREAD_RESULT.md](docs/UNREAD_RESULT.md).
+- `vulture-changed` without Vulture installed says which extra to install.
 - `sabotage/broken-import` (`removed-still-referenced`, `added-missing-module`, error): a symbol or module removed while other modules still import it, or an added first-party import that does not resolve. Submodule imports and re-exports are understood; the rules read paths against the repository root, not the working directory. `ruff` reports neither; `mypy` reports them inside a full type-check.
 - `code-quality/cognitive-complexity` (info, over 25): SonarSource cognitive complexity — the cumulative view that `deep-nesting` alone misses. Never counted as a warning.
 - `sabotage/*` stay a pointer, not a verdict: `removed-test` also sees a test file deleted as a whole, and drops to info when the deleted file's header names an existing successor; `test-weakened` drops to info for a fixture move (parameters gained, no assertion lost). The commit subject is only quoted in the finding detail and never changes a level — the author writes it.

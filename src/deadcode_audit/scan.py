@@ -4,7 +4,8 @@ This is the unified surface aislop calls ``scan`` — one pass over a set of fil
 ``Diagnostic[]`` + a 0–100 score, rendered as terminal / JSON / SARIF / agent-prompt. Detectors
 come from :mod:`deadcode_audit.detectors`, plus the whole-tree ``reachability/dead-symbol`` rule
 (:func:`deadcode_audit.structure.reachability_scan.dead_symbol_diagnostics`) so ``ci`` gates on unreferenced symbols,
-and the ``reachability/duplicate-constant`` warning (:func:`~deadcode_audit.structure.reachability_scan.duplicate_constant_diagnostics`).
+the ``reachability/duplicate-constant`` warning (:func:`~deadcode_audit.structure.reachability_scan.duplicate_constant_diagnostics`)
+and the ``reachability/unread-result`` hint (:mod:`deadcode_audit.structure.unread_result`).
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from deadcode_audit.detectors.sabotage import (
     test_weakening,
     vacuous_test,
 )
+from deadcode_audit.diagnostic import Severity
 from deadcode_audit.framework import Detector, run_detectors
 from deadcode_audit.scoring import (
     DEFAULT_SMOOTHING,
@@ -32,7 +34,7 @@ from deadcode_audit.scoring import (
     OK_THRESHOLD,
     calculate_score,
 )
-from deadcode_audit.structure import architecture, reachability_scan
+from deadcode_audit.structure import architecture, reachability_scan, unread_result
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -58,6 +60,7 @@ UNCOMMITTED_NOT_COVERED = "uncommitted changes are not covered; rerun with --wor
 INCOMPLETE_LABEL = "Incomplete"
 SOURCE_SUFFIXES = javascript.SUFFIXES | {".py"}
 _DIGITS = re.compile(r"\d+")
+_UNREAD = unread_result.UNREAD_RESULT_RULE.rule
 _SKIPPED_DIRS = frozenset({"node_modules", ".git", ".venv", "venv", "__pycache__", "mutants"})
 
 
@@ -109,13 +112,15 @@ def resolve_target_files(
     return files
 
 
-def _python_diagnostics(files: list[Path], detectors: Sequence[Detector], dead_symbols: bool) -> list[Diagnostic]:
+def _python_diagnostics(files: list[Path], detectors: Sequence[Detector], dead_symbols: bool, cfg: config.DeadcodeConfig) -> list[Diagnostic]:
     sources = [(path, layout.read_text(path)) for path in files]
     diagnostics = run_detectors(sources, detectors)
     if dead_symbols:
         diagnostics += reachability_scan.dead_symbol_diagnostics(files)
         diagnostics += reachability_scan.duplicate_constant_diagnostics(files)
         diagnostics += architecture.shallow_module_diagnostics(files)
+        if cfg.rule_severity.get(_UNREAD) != "off":
+            diagnostics += unread_result.unread_result_diagnostics(files)
     return diagnostics
 
 
@@ -156,7 +161,7 @@ def _result(
     specs = [spec for detector in detectors for spec in detector.rules] + list(architecture.RULES)
     style_rules = frozenset(spec.rule for spec in specs if spec.style)
     score = calculate_score(
-        diagnostics,
+        [d for d in diagnostics if d.rule != _UNREAD or d.severity is not Severity.INFO],  # a place to look at costs no points
         weights=cfg.weights or None,
         smoothing=cfg.smoothing if cfg.smoothing is not None else DEFAULT_SMOOTHING,
         source_file_count=count,
@@ -187,7 +192,7 @@ def run_scan(
     the documented contract — so a rule declared ``style=True`` is always scored as style,
     never via a stale hardcoded list.
     """
-    return _result(_python_diagnostics(files, detectors, dead_symbols), len(files), cfg, detectors)
+    return _result(_python_diagnostics(files, detectors, dead_symbols, cfg), len(files), cfg, detectors)
 
 
 def _new_since_base(head: list[Diagnostic], base: list[Diagnostic]) -> tuple[list[Diagnostic], list[Diagnostic]]:
@@ -214,14 +219,15 @@ def _new_since_base(head: list[Diagnostic], base: list[Diagnostic]) -> tuple[lis
 
 
 def _finding_key(finding: Diagnostic) -> tuple[str, str, str]:
-    return finding.rule, finding.file_path, _DIGITS.sub("#", finding.message)
+    exact = finding.rule == _UNREAD  # its number says which value, not how many
+    return finding.rule, finding.file_path, finding.message if exact else _DIGITS.sub("#", finding.message)
 
 
-def _tree_findings(files: list[Path], detectors: Sequence[Detector]) -> list[Diagnostic]:
+def _tree_findings(files: list[Path], detectors: Sequence[Detector], cfg: config.DeadcodeConfig) -> list[Diagnostic]:
     """Findings of the Python detectors, the directory rule and the optional local JS/TS backend over ``files``."""
     python = [path for path in files if path.suffix == ".py"]
     js = [path for path in files if path.suffix in javascript.SUFFIXES]
-    findings = [*_python_diagnostics(python, detectors, True), *architecture.wide_directory_diagnostics(files), *ml_results.diagnostics()]
+    findings = [*_python_diagnostics(python, detectors, True, cfg), *architecture.wide_directory_diagnostics(files), *ml_results.diagnostics()]
     return findings + javascript.run(js) if js else findings
 
 
@@ -232,10 +238,14 @@ def _whole_tree(cfg: config.DeadcodeConfig, compare_branch: str) -> list[Path]:
 def _findings_new_since_base(detectors: Sequence[Detector], cfg: config.DeadcodeConfig, compare_branch: str) -> tuple[list[Diagnostic], list[Diagnostic]]:
     """Scan the whole current tree and the merge-base tree; return what only the current tree has."""
     kept = set(diffscope.git_lines("ls-files", "--cached", "--others", "--exclude-standard"))  # ignored files are not the work
-    head = _tree_findings([path for path in _whole_tree(cfg, compare_branch) if path.as_posix() in kept], detectors)
+    head = _tree_findings([path for path in _whole_tree(cfg, compare_branch) if path.as_posix() in kept], detectors, cfg)
     with diffscope.base_tree(compare_branch) as base_root, layout.rooted_at(base_root):
-        base = _tree_findings(_whole_tree(cfg, compare_branch), detectors)
-    return _new_since_base(head, base)
+        base = _tree_findings(_whole_tree(cfg, compare_branch), detectors, cfg)
+    failed = [f for f in head + base if f.rule == _UNREAD and f.line < 1][:1]
+    if failed:  # one side was not checked, so there is nothing to compare
+        head = [f for f in head if f.rule != _UNREAD]
+    caused, unattributed = _new_since_base(head, base)
+    return caused, unattributed + failed
 
 
 def run_source_scan(files: list[Path], detectors: Sequence[Detector], cfg: config.DeadcodeConfig, compare_branch: str | None = None, worktree: bool = False) -> ScanResult:
@@ -249,7 +259,7 @@ def run_source_scan(files: list[Path], detectors: Sequence[Detector], cfg: confi
     uncovered = UNCOMMITTED_NOT_COVERED if compare_branch is not None and not worktree and diffscope.uncommitted_files() else None
     unattributed: list[Diagnostic] = []
     if compare_branch is None:
-        findings = _tree_findings(files, detectors)
+        findings = _tree_findings(files, detectors, cfg)
     else:
         findings, unattributed = _findings_new_since_base(detectors, cfg, compare_branch)
     sabotage_findings = [
@@ -268,7 +278,9 @@ def run_source_scan(files: list[Path], detectors: Sequence[Detector], cfg: confi
             for finding in sabotage_findings
         ]
     findings += sabotage_findings
-    not_checked = [*ml_results.not_checked(), *([protected_surface.NO_DIFF] if compare_branch is None else [])]
+    failed = [f for f in findings + unattributed if f.rule == _UNREAD and f.line < 1]
+    findings, unattributed = ([f for f in found if f not in failed] for found in (findings, unattributed))
+    not_checked = [*ml_results.not_checked(), *([protected_surface.NO_DIFF] if compare_branch is None else []), *(f"{f.rule}: {f.message}" for f in failed)]
     if not js:
         return _result(findings, len(python), cfg, detectors, uncovered=uncovered, unattributed=unattributed, not_checked=not_checked)
     return _result(findings, len(files), cfg, detectors, {"python": len(python), "javascript_typescript": len(js)}, uncovered, unattributed, not_checked)

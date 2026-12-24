@@ -163,7 +163,9 @@ def _cmd_rules(_args: argparse.Namespace) -> int:
         DUPLICATE_CONSTANT_RULE,
     )
 
-    for spec in sorted([*all_rule_specs(ALL_DETECTORS), DEAD_SYMBOL_RULE, DUPLICATE_CONSTANT_RULE, *ARCHITECTURE_RULES, *RULE_SPECS], key=lambda s: s.rule):
+    from deadcode_audit.structure.unread_result import UNREAD_RESULT_RULE
+
+    for spec in sorted([*all_rule_specs(ALL_DETECTORS), DEAD_SYMBOL_RULE, DUPLICATE_CONSTANT_RULE, UNREAD_RESULT_RULE, *ARCHITECTURE_RULES, *RULE_SPECS], key=lambda s: s.rule):
         style = " [style]" if spec.style else ""
         print(f"{spec.rule:<34} {spec.engine:<13} {spec.default_severity.value:<8} {spec.category}{style}")
     return 0
