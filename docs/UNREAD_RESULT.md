@@ -34,7 +34,7 @@ called at app.py:7
 ## What it does not see
 
 - A function that returns one value, or a different number of values in different places: `return expensive()` is never checked.
-- Methods, decorated functions, functions passed as a value or named in a string.
+- Methods, decorated functions, functions passed as a value or named in a string, functions named like a Python builtin.
 - A function called from other files only, and only as `module.f()`, under another name, through a package that re-exports it or through a star import. The same goes for a module imported from a folder that `import_roots` does not list.
 - `pair = f(x)` followed by `pair[0]`; `f(x)[-1]`.
 - A field of a returned dictionary or object; an attribute that is written and never read; a parameter nobody passes.

@@ -152,6 +152,15 @@ def test_an_import_that_two_files_could_answer_proves_nothing(unread) -> None:
     assert unread({**files, "scripts/a.py": "def f(rows):\n    return rows\n"}) == {}
 
 
+def test_a_call_above_a_function_named_like_a_builtin_reaches_the_builtin(unread) -> None:
+    assert unread({"src/a.py": "print(divmod(9, 4)[0])\n\n\ndef divmod(a, b):\n    return a // b, a % b\n"}) == {}
+
+
+def test_a_comment_is_not_a_reader_and_a_name_may_be_in_any_script(unread) -> None:
+    assert unread({"src/a.py": F + CALL, "src/notes.py": "# f is described here\n"}) == {"src/a.py": {1}}
+    assert unread({"src/a.py": (F + CALL).replace("f(", "счёт("), "src/notes.py": ""}) == {"src/a.py": {1}}
+
+
 def test_only_the_files_asked_about_are_judged_but_readers_are_sought_everywhere(unread) -> None:
     unread({"src/a.py": F, "src/b.py": F + "print(f([1])[0])\n", "src/c.py": "from a import f\n\nprint(f([1])[0])\n"})
     assert [f.path.as_posix() for f in unread_result.find_unread_results([Path("src/a.py")])] == ["src/a.py"]

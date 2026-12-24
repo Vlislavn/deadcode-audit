@@ -247,6 +247,12 @@ def _successor(compare_branch: str, path: Path) -> str | None:
     return None
 
 
+def _deleted_with_source(compare_branch: str, path: Path, sources: list[Path]) -> bool:
+    """Whether the deleted test file names a program the same diff deleted: they went together, nothing is left unchecked."""
+    base = diffscope.git_output("show", f"{diffscope.merge_base(compare_branch)}:{path.as_posix()}")
+    return any(re.search(rf"\b{re.escape(source.stem)}\b", base) for source in sources if source.stem != "__init__")
+
+
 def diagnostics(compare_branch: str | None, *, worktree: bool = False) -> list[Diagnostic]:
     """Whole-tree findings for test functions the diff removed (``None`` -> nothing)."""
     if compare_branch is None:
@@ -254,7 +260,9 @@ def diagnostics(compare_branch: str | None, *, worktree: bool = False) -> list[D
     changed = [p for p in diffscope.changed_files(compare_branch, suffixes=frozenset({".py"}), worktree=True) if layout.is_test_path(p) and p.name != "conftest.py"]
     # Файл, удалённый целиком, в changed_files не попадает (фильтр ACMR и проверка существования),
     # поэтому пропажу всего тест-файла при живом коде ловим отдельным списком (слово владельца D964).
-    gone = [p for p in diffscope.deleted_files(compare_branch, suffixes=frozenset({".py"}), worktree=worktree) if layout.is_test_path(p) and p.name != "conftest.py"]
+    deleted = diffscope.deleted_files(compare_branch, suffixes=frozenset({".py"}), worktree=worktree)
+    sources = [p for p in deleted if not layout.is_test_path(p)]
+    gone = [p for p in deleted if layout.is_test_path(p) and p.name != "conftest.py" and not _deleted_with_source(compare_branch, p, sources)]
     paths = sorted({*changed, *gone})
     if _consolidation(compare_branch):
         return []

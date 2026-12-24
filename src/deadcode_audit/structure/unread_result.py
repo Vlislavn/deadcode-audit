@@ -8,6 +8,7 @@ Limits and measurements: ``docs/UNREAD_RESULT.md``.
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -39,7 +40,7 @@ UNREAD_RESULT_RULE = RuleSpec(
 )
 
 FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
-_IDENT = re.compile(r"[A-Za-z_]\w*")
+_IDENT = re.compile(r"[^\W\d]\w*")
 _SKIPPED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "mutants", "site-packages"}
 _READS_LOCALS = {"locals", "vars", "dir", "eval", "exec"}
 
@@ -146,7 +147,7 @@ def _functions(files: list[Path], everywhere: set[Path]) -> dict[str, list[Retur
     by_name: dict[str, list[Returned]] = defaultdict(list)
     for path in files:
         tree = None if layout.is_test_path(path) else safe_parse((layout.REPO_ROOT / path).read_bytes())  # type: ignore[arg-type]
-        found = [n for n in tree.body if isinstance(n, FunctionNode) and not n.decorator_list and _size(n) > 1] if tree else []
+        found = [n for n in tree.body if isinstance(n, FunctionNode) and not (n.decorator_list or hasattr(builtins, n.name)) and _size(n) > 1] if tree else []
         module = module_dotted_name(path) if found else None
         if sum(other.endswith(f".{module}") for other in paths) != 1:
             module = None  # "a" may be src/a.py or scripts/a.py, depending on how the program is started
@@ -166,22 +167,23 @@ def find_unread_results(files: list[Path]) -> list[Returned]:
         # most functions are read somewhere early on, and then need no further search
         named = {name: found for name in words if (found := [f for f in by_name[name] if f.unread])}
         if named and not layout.is_test_path(path):
-            _read_file(path, safe_parse(raw) or ast.Module([], []), named)  # type: ignore[arg-type]  # bytes keep the encoding
+            _read_file(path, safe_parse(raw), named)  # type: ignore[arg-type]  # bytes keep the encoding
     return [f for f in functions if f.calls and f.unread]
 
 
-def _read_file(path: Path, tree: ast.Module, named: dict[str, list[Returned]]) -> None:
+def _read_file(path: Path, parsed: ast.Module | None, named: dict[str, list[Returned]]) -> None:
     """Record what one file reads of the functions ``named`` in it.
 
     Any use of the name can read. Only a plain call proves that the function is called: in its own file, or where the
     name is imported straight from it.
     """
+    tree = parsed or ast.Module([], [])
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     bound = Counter(filter(None, map(_bound_name, parents)))
     own = {n.name for n in tree.body if isinstance(n, FunctionNode) and bound[n.name] == 1 and not bound["*"]}
-    hidden = {name for node in parents for name in _hidden_uses(node)}
+    hidden = {name for node in parents for name in _hidden_uses(node)} if parsed else set(named)
     for name, function in ((name, f) for name, namesakes in named.items() for f in namesakes):
-        if not tree.body or name in hidden or (function.path == path and name not in own):
+        if name in hidden or (function.path == path and name not in own):
             function.read.update(range(function.size))  # unparsable, passed around as a string, or ambiguous here
     facts = collect_module_facts("", path, tree)
     imports = Counter(facts.from_imports if facts.dotted and not bound["*"] else ())
