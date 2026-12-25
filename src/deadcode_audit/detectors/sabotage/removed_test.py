@@ -64,12 +64,12 @@ def detect(ctx: FileContext) -> list[Diagnostic]:
     return []
 
 
-def _tests(source: str) -> dict[str, set[str]]:
-    """``{test name: names its body mentions}`` for one file (empty on a syntax error)."""
+def _tests(source: str) -> dict[str, set[str]] | None:
+    """``{test name: names its body mentions}`` for one file; ``None`` when it does not parse, which is not "no tests"."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return {}
+        return None
     return {
         node.name: {n for n in _mentioned_names(node) if n and not n.startswith("test") and n not in _BUILTINS}
         for node in ast.walk(tree)
@@ -150,9 +150,9 @@ def _file_findings(compare_branch: str, path: Path) -> tuple[list[Diagnostic], l
     posix = path.as_posix()
     base_source = diffscope.git_output("show", f"{diffscope.merge_base(compare_branch)}:{posix}")
     head_source = layout.read_text(path) if (layout.REPO_ROOT / path).is_file() else ""
-    before = _tests(base_source)
+    before = _tests(base_source) or {}
     after = _tests(head_source)
-    if head_source.strip() and not after:
+    if after is None:
         return ([diagnostic_from_spec(NOT_CHECKED, file_path=posix, line=1, message="not checked: the current test file does not parse, so removals cannot be told from a broken edit")], [])
     # Переименование — не удаление: `test_x` -> `test_x_renamed` не должно считаться пропажей.
     # Переименование распознаём только по значимой основе: тест, названный просто `test`, иначе считается
@@ -288,7 +288,7 @@ def diagnostics(compare_branch: str | None, *, worktree: bool = False) -> list[D
             base_source = diffscope.git_output("show", f"{diffscope.merge_base(compare_branch)}:{path.as_posix()}")
         except RuntimeError:
             continue
-        for mentioned in _tests(base_source).values():
+        for mentioned in (_tests(base_source) or {}).values():
             base_names |= mentioned
     with_source = _source_removed(compare_branch, base_names)
     findings: list[Diagnostic] = []

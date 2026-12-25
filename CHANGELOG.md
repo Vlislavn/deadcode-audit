@@ -48,6 +48,7 @@
 - Internal restructure (no behaviour or CLI change): `deadcode_audit` modules grouped into `structure/`, `overlap/`, `js/` and `gates/` subpackages; `diffscope` split into git primitives (`diffscope`) and repo layout (`layout`); `suppress`/`_mask` folded into `framework`; `reachability` split into `resolver` + gate; the self-scan is now free of architecture and file-too-large findings. Top-level `from deadcode_audit import ...` names are unchanged; deep imports such as `deadcode_audit.cycles` moved (e.g. `deadcode_audit.structure.cycles`).
 
 ### Fixed
+- `sabotage/removed-test`: a healthy test file without `test…` functions is no longer reported as "does not parse"; when an edit removes every test from a file that still parses, the removed tests are reported.
 - `ai-slop/redundant-try-catch`: a bare `raise` handler followed by a later handler that could catch the same error (bare/`Exception`/builtin supertype, or unresolvable) shields it and is no longer reported.
 - `reachability-scan`/`scan` honor `project.vulture_whitelist` (names in it are consumed, as for Vulture). Vulture ignores pydantic `model_config`/`model_fields` by default.
 - `hardcoded-secret`: a `*_token`-named constant holding a lowercase kebab/dotted label of 2-5 letter-only words (e.g. `"triage-approved"`) is no longer flagged; strong name parts (password/secret/api_key/...) and known credential shapes are unaffected.

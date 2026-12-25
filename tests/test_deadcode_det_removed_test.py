@@ -80,6 +80,17 @@ def test_unparsable_current_file_is_not_checked_rather_than_guessed(repo) -> Non
     assert "does not parse" in findings[0].message
 
 
+def test_a_healthy_file_without_test_functions_is_not_called_unparsable(repo) -> None:
+    """No tests in the file is an answer; only a syntax error is "not checked"."""
+    script = "import calc\n\nassert calc.combine(1, 2) == 3\n"
+    assert repo({"calc.py": MODULE, "tests/check-rpc.py": script}, {"tests/check-rpc.py": script + "print('ok')\n"}) == []
+
+
+def test_all_tests_removed_from_a_file_that_still_parses_are_reported(repo) -> None:
+    findings = repo({"calc.py": MODULE, "tests/test_calc.py": TEST}, {"tests/test_calc.py": "from calc import combine\n"})
+    assert [f.rule for f in findings] == [RULE, RULE]
+
+
 # --- whole-file deletion and the successor pointer (rounds 100 / D964) ----------------------------
 
 
