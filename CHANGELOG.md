@@ -4,7 +4,7 @@
 
 ### Added
 
-- `sabotage/removed-test` stays silent when every program the deleted test file names, by path or import, is deleted by the same diff. A test of a program that is still there is reported whatever else the diff deletes.
+- `sabotage/removed-test` stays silent when every program the deleted test file names, by path or import, is deleted by the same diff. A test of a program that is still there is reported whatever else the diff deletes. So is a test whose function moved to another file or lives in the package itself.
 - `reachability/unread-result` (info) in `scan`: a function returns several values and the repository has no reader for one of them. Names the place, not the lines; with `--changed`, only places the change added. Costs no points. What it misses and how it was measured: [docs/UNREAD_RESULT.md](docs/UNREAD_RESULT.md).
 - `vulture-changed` without Vulture installed says which extra to install.
 - `sabotage/broken-import` (`removed-still-referenced`, `added-missing-module`, error): a symbol or module removed while other modules still import it, or an added first-party import that does not resolve. Submodule imports and re-exports are understood; the rules read paths against the repository root, not the working directory. `ruff` reports neither; `mypy` reports them inside a full type-check.

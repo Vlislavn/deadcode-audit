@@ -103,8 +103,9 @@ def test_test_file_deleted_as_a_whole_while_its_code_lives_is_reported(repo) -> 
 
 
 def test_test_file_deleted_with_the_program_it_names_is_not_reported(repo) -> None:
-    by_import = {"lib/calc.py": MODULE, "other.py": MODULE, "tests/test_calc.py": TEST}
-    assert repo(by_import, {"lib/calc.py": None, "tests/test_calc.py": None}) == []
+    by_import = {"lib/calc.py": MODULE, "other.py": MODULE, "other/calc/__init__.py": MODULE, "tests/test_calc.py": TEST}
+    docstring = '"""How the notes are kept, long enough not to look like a renamed calc.py:\n\ndef combine(a, b):\n"""\nNOTES = ["first", "second", "third"]\n'
+    assert repo(by_import, {"lib/calc.py": None, "notes.py": docstring, "tests/test_calc.py": None}) == []
 
 
 @pytest.mark.parametrize("unrelated", ["tools/run.py", "old/calc.py", "second.py"])
@@ -113,6 +114,32 @@ def test_a_test_of_a_living_program_is_reported_whatever_else_the_diff_deletes(r
     test = "import subprocess\nimport second\n" + TEST + "\n\ndef test_cli():\n    assert subprocess.run(['x']) and combine(1, 2)\n"
     findings = repo({"calc.py": MODULE, unrelated: "x = 1\n", "tests/test_calc.py": test}, {unrelated: None, "tests/test_calc.py": None})
     assert any("test_combine" in f.message for f in findings)
+
+
+@pytest.mark.parametrize("there", ["", "class Helper:\n    def combine(self):\n        return 0\n\n\n", '"""Example:\n\ndef combine(a, b):\n"""\n\n\n'])
+def test_a_test_deleted_when_its_function_moved_to_another_file_is_reported(repo, there: str) -> None:
+    """The file is gone, the function is not: a move leaves it unchecked, also next to a method or a docstring of the same name."""
+    before = {"calc.py": MODULE, "core/common.py": there or "X = 1\n", "tests/test_calc.py": TEST}
+    findings = repo(before, {"calc.py": None, "core/common.py": there + MODULE, "tests/test_calc.py": None})
+    assert [f.rule for f in findings] == [RULE, RULE]
+
+
+def test_a_helper_imported_from_the_living_package_does_not_stand_for_the_deleted_program(repo) -> None:
+    test = "from lib import setup\n" + TEST.replace("from calc", "from lib.calc")
+    before = {"lib/__init__.py": "def setup():\n    return 1\n", "lib/calc.py": MODULE, "tests/test_calc.py": test}
+    assert repo(before, {"lib/calc.py": None, "tests/test_calc.py": None}) == []
+
+
+def test_an_odd_encoding_or_file_name_does_not_stop_the_audit(repo, tmp_path: Path) -> None:
+    (tmp_path / "calc.py").write_bytes(b"# coding: latin-1\n# caf\xe9\n" + MODULE.encode())
+    before = {"old/calc.py": "X = 1\n", 'core/a"b.py': MODULE, ":extra.py": MODULE, "core/имя с пробелом.py": MODULE, "tests/test_calc.py": TEST}
+    findings = repo(before, {"old/calc.py": None, 'core/a"b.py': None, "tests/test_calc.py": None})
+    assert [f.rule for f in findings] == [RULE, RULE]
+
+
+def test_a_test_of_a_living_package_is_reported_when_a_stray_file_of_the_same_name_goes(repo) -> None:
+    findings = repo({"calc/__init__.py": MODULE, "old/calc.py": "X = 1\n", "tests/test_calc.py": TEST}, {"old/calc.py": None, "tests/test_calc.py": None})
+    assert [f.rule for f in findings] == [RULE, RULE]
 
 
 def test_deleted_shim_whose_header_names_a_living_successor_is_info(repo) -> None:

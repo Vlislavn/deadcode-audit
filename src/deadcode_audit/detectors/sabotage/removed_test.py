@@ -36,7 +36,8 @@ from deadcode_audit.diagnostic import (
     Severity,
     diagnostic_from_spec,
 )
-from deadcode_audit.structure.resolver import collect_module_facts
+from deadcode_audit.framework import safe_parse
+from deadcode_audit.structure.resolver import collect_module_facts, module_dotted_name
 
 if TYPE_CHECKING:
     from deadcode_audit.framework import FileContext
@@ -91,8 +92,8 @@ def _mentioned_names(func: ast.AST) -> set[str]:
     return names
 
 
-def _alive(name: str) -> bool:
-    """Whether ``name`` is still *defined* (``def``/``class``/assignment) in a tracked non-test file.
+def _defined_in(name: str, *tree: str) -> set[str]:
+    """Tracked non-test files, now or in ``tree``, where ``name`` is *defined* (``def``/``class``/assignment).
 
     A plain mention is not enough: ``json``, ``loads`` or ``result`` survive any refactor and would make every
     removed test look guarded. The definition is what a test exercises.
@@ -100,8 +101,26 @@ def _alive(name: str) -> bool:
     # git grep uses POSIX ERE: `\s` and `\b` are not supported there, `[[:space:]]` and the word boundary via
     # a trailing character class are. Getting this wrong silently returns "nothing alive" for every name.
     pattern = rf"^[[:space:]]*(async def|def|class)[[:space:]]+{name}([^A-Za-z0-9_]|$)|^[[:space:]]*{name}[[:space:]]*(:[^=]*)?="
-    hits = diffscope.git_lines("grep", "-l", "-E", "-e", pattern, "--", "*.py", ":!tests/*", ":!*/tests/*", ":!test_*.py", ":!*_test.py")
-    return bool(hits)
+    hits = diffscope.git_output("grep", "-z", "-l", "-E", "-e", pattern, *tree, "--", "*.py", ":!tests/*", ":!*/tests/*", ":!test_*.py", ":!*_test.py")
+    return {hit.removeprefix(f"{tree[0]}:" if tree else "") for hit in hits.split("\0") if hit}
+
+
+def _binds(node: ast.stmt, name: str) -> bool:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return node.name == name
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) and node.value else []
+    return any(isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store) and part.id == name for target in targets for part in ast.walk(target))
+
+
+def _module_defines(name: str, *tree: str) -> set[str]:
+    """The files of :func:`_defined_in` whose module body itself defines ``name``: not a method, not a line of a docstring."""
+    found = set()
+    for file in _defined_in(name, *tree):
+        source = diffscope.git_output("show", f"{tree[0]}:{file}") if tree else (layout.REPO_ROOT / file).read_text(encoding="utf-8", errors="replace")
+        module = safe_parse(source.removeprefix("\ufeff"))
+        if module is not None and any(_binds(node, name) for node in module.body):
+            found.add(file)
+    return found
 
 
 _HELPERS = frozenset({"setattr", "getattr", "delattr", "iter", "next", "object", "type", "list", "dict",
@@ -118,8 +137,8 @@ def _subject_alive(test_name: str, mentioned: set[str]) -> bool:
     """
     in_name = sorted((n for n in mentioned if n in test_name), key=len, reverse=True)
     if in_name:
-        return any(_alive(n) for n in in_name)
-    return any(_alive(n) for n in mentioned if n not in _HELPERS)
+        return any(_defined_in(n) for n in in_name)
+    return any(_defined_in(n) for n in mentioned if n not in _HELPERS)
 
 
 def _source_removed(compare_branch: str, names: set[str]) -> bool:
@@ -253,7 +272,8 @@ def _deleted_with_source(compare_branch: str, path: Path, sources: list[Path]) -
     """Whether every program the deleted test file names is deleted by the same diff: they went together.
 
     A program is named by its path or by an import; a bare word proves nothing (``subprocess.run`` is not ``run.py``).
-    One named program that is still there is enough to keep the finding.
+    One named program that is still there is enough to keep the finding. So is a function imported from
+    a deleted file but still defined in the package itself or newly defined in another file: the function moved.
     """
     base = diffscope.git_output("show", f"{diffscope.merge_base(compare_branch)}:{path.as_posix()}")
     facts = collect_module_facts(base, path)
@@ -262,6 +282,13 @@ def _deleted_with_source(compare_branch: str, path: Path, sources: list[Path]) -
     named |= {module.replace(".", "/") for module in imported if module.split(".")[0] not in sys.stdlib_module_names}
     if not _any_named(named, sources):
         return False
+    for module, name, _ in facts.from_imports:
+        package = module.replace(".", "/")
+        if not _any_named({package, f"{package}/{name}"} & named, sources):
+            continue
+        now = _module_defines(name)
+        if now - _module_defines(name, diffscope.merge_base(compare_branch)) or any(module_dotted_name(Path(file)) == module for file in now):
+            return False
     return not _any_named(named, [p for line in diffscope.git_lines("ls-files", "--", "*.py") if not layout.is_test_path(p := Path(line))])
 
 
