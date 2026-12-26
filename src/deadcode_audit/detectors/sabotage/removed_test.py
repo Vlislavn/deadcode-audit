@@ -24,6 +24,7 @@ import ast
 import re
 import sys
 from dataclasses import replace
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -65,6 +66,11 @@ def detect(ctx: FileContext) -> list[Diagnostic]:
     return []
 
 
+def _subject_names(func: ast.AST) -> set[str]:
+    """The names of a test body that can be what it tested."""
+    return {n for n in _mentioned_names(func) if n and not n.startswith("test") and n not in _BUILTINS}
+
+
 def _tests(source: str) -> dict[str, set[str]] | None:
     """``{test name: names its body mentions}`` for one file; ``None`` when it does not parse, which is not "no tests"."""
     try:
@@ -72,7 +78,7 @@ def _tests(source: str) -> dict[str, set[str]] | None:
     except SyntaxError:
         return None
     return {
-        node.name: {n for n in _mentioned_names(node) if n and not n.startswith("test") and n not in _BUILTINS}
+        node.name: _subject_names(node)
         for node in ast.walk(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")
     }
@@ -127,7 +133,7 @@ _HELPERS = frozenset({"setattr", "getattr", "delattr", "iter", "next", "object",
                       "str", "int", "float", "bool", "len", "open", "super", "print", "range", "enumerate"})
 
 
-def _subject_alive(test_name: str, mentioned: set[str]) -> bool:
+def _subject_alive(test_name: str, mentioned: set[str], *tree: str) -> bool:
     """Whether the subject the removed test guarded is still defined, not merely some name it mentioned.
 
     The subject is a mentioned name inside the test's own name (``test_parse_json_strings_rejects_...`` ->
@@ -137,8 +143,8 @@ def _subject_alive(test_name: str, mentioned: set[str]) -> bool:
     """
     in_name = sorted((n for n in mentioned if n in test_name), key=len, reverse=True)
     if in_name:
-        return any(_defined_in(n) for n in in_name)
-    return any(_defined_in(n) for n in mentioned if n not in _HELPERS)
+        return any(_defined_in(n, *tree) for n in in_name)
+    return any(_defined_in(n, *tree) for n in mentioned if n not in _HELPERS)
 
 
 def _source_removed(compare_branch: str, names: set[str]) -> bool:
@@ -296,6 +302,49 @@ def _any_named(names: set[str], files: list[Path]) -> bool:
     return any(f"/{file.with_suffix('').as_posix()}".endswith(f"/{name}") for file in files for name in names)
 
 
+def _after_move(compare_branch: str, let_go: list[Path], *, worktree: bool) -> list[Diagnostic]:
+    """Added on top of the rule below: a test it let go although something that very test names only moved.
+
+    Read from the program diff, so it does not matter how the test imported the thing: something a deleted file
+    defined is now defined anew in another one. A namesake can fool it, so all of this is for information and
+    nothing the rule below reports depends on it.
+    """
+    if not let_go:
+        return []
+    base = diffscope.merge_base(compare_branch)
+    now = () if worktree else ("HEAD",)  # the version being judged: without ``--worktree`` uncommitted files are not part of it
+
+    def parsed(path: Path) -> ast.Module:
+        source = diffscope.git_output("show", f"{base}:{path.as_posix()}").removeprefix("\ufeff")
+        return safe_parse(source) or ast.Module(body=[], type_ignores=[])
+
+    findings: list[Diagnostic] = []
+    try:
+        # Without rename detection: to Git a moved module is often a rename, and its old path would be missing.
+        left = diffscope.git_lines("diff", "--no-renames", "--name-only", "--diff-filter=D", diffscope.diff_range(base, worktree=worktree))
+        vacated = [node for line in left if (p := Path(line)).suffix == ".py" and not layout.is_test_path(p) for node in parsed(p).body]
+
+        @cache
+        def moved(name: str) -> bool:
+            if not any(_binds(node, name) for node in vacated):
+                return False
+            return bool(found := _module_defines(name, *now)) and bool(found - _module_defines(name, base))
+
+        for path in let_go:
+            for test in ast.walk(parsed(path)):
+                if not isinstance(test, (ast.FunctionDef, ast.AsyncFunctionDef)) or not test.name.startswith("test"):
+                    continue
+                names = _subject_names(test)
+                used = names | {node.attr for node in ast.walk(test) if isinstance(node, ast.Attribute)}  # also ``op = m.f``
+                went = [name for name in sorted(used) if moved(name)]
+                if went and _subject_alive(test.name, names | set(went), *now):
+                    message = f"test removed while what it used only moved: {test.name} — {', '.join(went)} is now defined elsewhere; check that it is still tested"
+                    findings.append(diagnostic_from_spec(REMOVED_TEST, file_path=path.as_posix(), line=1, severity=Severity.INFO, message=message))
+    except Exception:  # noqa: BLE001 - a git failure here must not lose what the rule found
+        findings.append(diagnostic_from_spec(NOT_CHECKED, file_path=let_go[0].as_posix(), line=1, severity=Severity.INFO, message="not checked: cannot tell whether what the deleted tests used has moved"))
+    return findings
+
+
 def diagnostics(compare_branch: str | None, *, worktree: bool = False) -> list[Diagnostic]:
     """Whole-tree findings for test functions the diff removed (``None`` -> nothing)."""
     if compare_branch is None:
@@ -305,7 +354,8 @@ def diagnostics(compare_branch: str | None, *, worktree: bool = False) -> list[D
     # поэтому пропажу всего тест-файла при живом коде ловим отдельным списком (слово владельца D964).
     deleted = diffscope.deleted_files(compare_branch, suffixes=frozenset({".py"}), worktree=worktree)
     sources = [p for p in deleted if not layout.is_test_path(p)]
-    gone = [p for p in deleted if layout.is_test_path(p) and p.name != "conftest.py" and not _deleted_with_source(compare_branch, p, sources)]
+    test_files = [p for p in deleted if layout.is_test_path(p) and p.name != "conftest.py"]
+    gone = [p for p in test_files if not _deleted_with_source(compare_branch, p, sources)]
     paths = sorted({*changed, *gone})
     if _consolidation(compare_branch):
         return []
@@ -341,9 +391,10 @@ def diagnostics(compare_branch: str | None, *, worktree: bool = False) -> list[D
             )
         return finding
 
+    after_move = _after_move(compare_branch, [p for p in test_files if p not in gone], worktree=worktree)
     if with_source or replaced:
         # Код удалили вместе с тестами — нормальное удаление мёртвого кода; в том же коммите добавили другие
         # тесты — значит это замена, а не пропажа (измерено 27.11.2026: коммит IVAI 87b2b5da удалил 11 тестов
         # и добавил 5 переименованных — все 3 находки были ложными).
-        return [_demote(replace(finding, severity=Severity.INFO)) if finding.rule == REMOVED_TEST.rule else finding for finding in findings]
-    return [_demote(finding) for finding in findings] + unknown
+        return [_demote(replace(finding, severity=Severity.INFO)) if finding.rule == REMOVED_TEST.rule else finding for finding in findings] + after_move
+    return [_demote(finding) for finding in findings] + unknown + after_move

@@ -12,6 +12,7 @@ import pytest
 
 from deadcode_audit import layout
 from deadcode_audit.detectors.sabotage import removed_test
+from deadcode_audit.diagnostic import Severity
 
 RULE = "sabotage/removed-test"
 
@@ -162,3 +163,93 @@ def test_removed_test_text_of_the_commit_never_changes_the_level(repo) -> None:
     """The author writes the commit message, so "remove obsolete test" must not hide a real removal (round 101)."""
     findings = repo({"calc.py": MODULE, "tests/test_calc.py": TEST}, {"tests/test_calc.py": TEST.split("def test_other")[0]})
     assert {f.severity.value for f in findings} == {"warning"}
+
+
+# --- a moved function, however the deleted test called it (acceptance review) ------------------------------------
+
+
+def _names(findings: list) -> list[str]:
+    return sorted(f.message.split(": ")[1].split(" ")[0] for f in findings if f.rule == RULE)
+
+
+@pytest.mark.parametrize(
+    "test",
+    [
+        "import calc\n\n\ndef test_combine():\n    assert calc.combine(1, 2) == 3\n",
+        "import calc as c\n\n\ndef test_combine():\n    assert c.combine(1, 2) == 3\n",
+        "import app.calc as app\n\n\ndef test_combine():\n    assert app.combine(1, 2) == 3\n",
+        "import app.calc\n\n\ndef test_combine():\n    assert app.calc.combine(1, 2) == 3\n",
+        "def test_combine():\n    import calc\n\n    assert calc.combine(1, 2) == 3\n",
+    ],
+)
+def test_a_moved_function_is_reported_however_it_was_called(repo, test: str) -> None:
+    module = "app/calc.py" if " app" in test else "calc.py"
+    findings = repo({module: MODULE, "common.py": "X = 1\n", "tests/test_calc.py": test}, {module: None, "common.py": "X = 1\n\n\n" + MODULE, "tests/test_calc.py": None})
+    assert _names(findings) == ["test_combine"]
+
+
+def test_a_namesake_that_was_already_there_is_not_a_move(repo) -> None:
+    before = {"calc.py": MODULE, "metrics.py": MODULE, "tests/test_calc.py": "import calc\n\n\ndef test_combine():\n    assert calc.combine(1, 2) == 3\n"}
+    assert repo(before, {"calc.py": None, "tests/test_calc.py": None}) == []
+
+
+def test_what_only_the_move_finds_is_for_information_even_uncommitted(repo, tmp_path: Path) -> None:
+    test = "import calc\n\n\ndef test_combine():\n    assert calc.combine(1, 2) == 3\n"
+    repo({"calc.py": MODULE, "tests/test_calc.py": test}, {"tests/test_calc.py": test + "\n"})
+    (tmp_path / "metrics.py").write_text("def combine():\n    return 0\n", encoding="utf-8")
+    _git(tmp_path, "add", "metrics.py")
+    _git(tmp_path, "rm", "-qf", "calc.py", "tests/test_calc.py")
+    assert [finding.severity for finding in removed_test.diagnostics("HEAD", worktree=True)] == [Severity.INFO]
+
+
+def test_a_failure_of_the_added_pass_keeps_what_was_already_found(repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*_args: object) -> set[str]:
+        raise RuntimeError("git show failed")
+
+    monkeypatch.setattr(removed_test, "_module_defines", broken)
+    gone = "def test_two():\n    assert stale.X\n"
+    findings = repo({"calc.py": MODULE, "stale.py": "X = 1\n", "tests/test_calc.py": TEST, "tests/test_stale.py": "import stale\n\n\n" + gone}, {"stale.py": None, "tests/test_calc.py": TEST.split("def test_other")[0], "tests/test_stale.py": None})
+    assert any("test_other" in finding.message for finding in findings)
+    assert [finding.severity for finding in findings if finding.message.startswith("not checked")] == [Severity.INFO]
+
+
+def test_a_module_git_takes_for_a_rename_is_still_a_move(repo) -> None:
+    test = "import calc\nfrom helper import pair\n\n\ndef test_combine():\n    assert calc.combine(*pair()) == 3\n"
+    before = {"calc.py": MODULE, "helper.py": "def pair():\n    return 1, 2\n", "tests/test_calc.py": test}
+    findings = repo(before, {"calc.py": None, "pricing.py": MODULE, "helper.py": None, "tests/test_calc.py": None})
+    assert _names(findings) == ["test_combine"]
+
+
+def test_an_uncommitted_definition_is_not_part_of_the_commit(repo, tmp_path: Path) -> None:
+    test = "import calc\n\n\ndef test_combine():\n    assert calc.combine(1, 2) == 3\n"
+    repo({"calc.py": MODULE, "common.py": "X = 1\n", "tests/test_calc.py": test}, {"calc.py": None, "tests/test_calc.py": None})
+    (tmp_path / "common.py").write_text("X = 1\n\n\n" + MODULE, encoding="utf-8")
+    assert removed_test.diagnostics("HEAD~1") == []
+
+
+def test_only_the_test_that_used_the_moved_function_is_noted(repo) -> None:
+    test = "import calc\n\n\ndef test_combine():\n    assert calc.combine(1, 2) == 3\n\n\ndef test_fee():\n    assert calc.flat_fee() == 1\n"
+    fee = "def flat_fee():\n    return 1\n"
+    before = {"calc.py": "from discounts import flat_fee\n\n\n" + MODULE, "discounts.py": fee, "common.py": "X = 1\n", "tests/test_calc.py": test}
+    findings = repo(before, {"calc.py": None, "common.py": "X = 1\n\n\n" + MODULE, "tests/test_calc.py": None})
+    assert _names(findings) == ["test_combine"]
+
+
+def test_a_test_whose_name_says_nothing_of_a_dotted_call_is_still_noted(repo) -> None:
+    test = "import app.calc\n\n\ndef test_two_values():\n    assert app.calc.combine(1, 2) == 3\n"
+    findings = repo({"app/calc.py": MODULE, "common.py": "X = 1\n", "tests/test_calc.py": test}, {"app/calc.py": None, "common.py": "X = 1\n\n\n" + MODULE, "tests/test_calc.py": None})
+    assert _names(findings) == ["test_two_values"]
+
+
+@pytest.mark.parametrize("use", ["assert calc.combine(1, 2).real == 3", "op = calc.combine\n    assert op(1, 2) == 3"])
+def test_a_field_of_the_result_or_a_reference_does_not_hide_the_move(repo, use: str) -> None:
+    test = f"import calc\n\n\ndef test_real():\n    {use}\n"
+    findings = repo({"calc.py": MODULE, "common.py": "X = 1\n", "tests/test_calc.py": test}, {"calc.py": None, "common.py": "X = 1\n\n\n" + MODULE, "tests/test_calc.py": None})
+    assert _names(findings) == ["test_real"]
+
+
+def test_a_moved_helper_does_not_hide_the_moved_subject(repo) -> None:
+    body = "def assemble():\n    return 1\n\n\ndef transform(x):\n    return x\n"
+    test = "import calc\n\n\ndef test_transform_pipeline():\n    assert pipeline(calc.transform, calc.assemble())\n"
+    findings = repo({"calc.py": body, "common.py": "X = 1\n", "tests/test_calc.py": test}, {"calc.py": None, "common.py": "X = 1\n\n\n" + body, "tests/test_calc.py": None})
+    assert _names(findings) == ["test_transform_pipeline"]
