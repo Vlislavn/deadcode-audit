@@ -278,6 +278,38 @@ def test_only_the_unreplaced_assertion_is_reported(repo, different_file, extra) 
     assert _names(repo(before, then)) == ["test_bad_header"]
 
 
+@pytest.mark.parametrize('context', ['helper', 'constant', 'class', 'fixture', 'annotation'])
+@pytest.mark.parametrize('same_check', [True, False])
+def test_renamed_assertion_in_unchanged_local_context(repo, context, same_check) -> None:
+    path = 'tests/test_calc.py'
+    old = TEST
+    if context == 'helper':
+        old += '\ndef helper():\n    return 17\n'
+    if context == 'constant':
+        old += '\nSAMPLE = 17\n'
+    if context == 'class':
+        imports, _, tests = old.partition('\n\n\n')
+        body = tests.replace('():', '(self):')
+        old = imports + '\n\nclass TestCalc:\n' + ''.join('    ' + line if line.strip() else line for line in body.splitlines(keepends=True))
+    if context == 'annotation':
+        old = old.replace('():', '() -> None:')
+    before = {'calc.py': MODULE, path: old}
+    if context == 'fixture':
+        before['tests/conftest.py'] = 'import pytest\n\n@pytest.fixture(autouse=True)\ndef sample():\n    return 17\n'
+    new = old.replace('test_combine', 'test_sum').replace('test_other', 'test_zero')
+    if not same_check:
+        new = new.replace('combine(0, 0) == 0', 'combine(4, 4) == 8')
+    assert _names(repo(before, {path: new})) == ([] if same_check else ['test_other'])
+
+
+def test_changed_fixture_does_not_confirm_a_rename(repo) -> None:
+    path = 'tests/test_calc.py'
+    fixture = 'tests/conftest.py'
+    before = {'calc.py': MODULE, path: TEST, fixture: 'SAMPLE = 17\n'}
+    then = {path: TEST.replace('test_other', 'test_zero'), fixture: 'SAMPLE = 18\n'}
+    assert _names(repo(before, then)) == ['test_other']
+
+
 def test_a_matching_name_prefix_and_call_do_not_confirm_a_replacement(repo) -> None:
     path = "tests/test_calc.py"
     before = {"calc.py": MODULE, path: TEST}

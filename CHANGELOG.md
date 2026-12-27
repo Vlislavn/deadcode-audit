@@ -48,6 +48,7 @@
 - Internal restructure (no behaviour or CLI change): `deadcode_audit` modules grouped into `structure/`, `overlap/`, `js/` and `gates/` subpackages; `diffscope` split into git primitives (`diffscope`) and repo layout (`layout`); `suppress`/`_mask` folded into `framework`; `reachability` split into `resolver` + gate; the self-scan is now free of architecture and file-too-large findings. Top-level `from deadcode_audit import ...` names are unchanged; deep imports such as `deadcode_audit.cycles` moved (e.g. `deadcode_audit.structure.cycles`).
 
 ### Fixed
+- `sabotage/removed-test` no longer treats a renamed simple assertion in the same file and unchanged context as a lost check. A different assertion still does not count as a replacement.
 - `sabotage/removed-test` reads HEAD for `--changed` and includes new, non-ignored Python files with `--worktree`. It distinguishes simple replacement assertions from unrelated additions, follows direct calls through re-exports, and suggests where to compare calls after a move.
 - `sabotage/removed-test`: a healthy test file without `test…` functions is no longer reported as "does not parse"; when an edit removes every test from a file that still parses, the removed tests are reported.
 - `ai-slop/redundant-try-catch`: a bare `raise` handler followed by a later handler that could catch the same error (bare/`Exception`/builtin supertype, or unresolvable) shields it and is no longer reported.

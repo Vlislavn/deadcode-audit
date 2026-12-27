@@ -17,6 +17,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import cache, cached_property, partial
 from pathlib import Path
@@ -371,19 +372,26 @@ def _source_removed(diff: str, names: set[str]) -> bool:
     return False
 
 
-def _assertion_key(tree: ast.Module, test: _Test, side: _Side, *, owner: str = '') -> tuple[tuple[str, str], str] | None:
+def _plain_test_class(node: ast.ClassDef) -> bool:
+    return not (node.bases or node.keywords or node.decorator_list or getattr(node, 'type_params', ()))
+
+
+def _assertion_key(tree: ast.Module, test: _Test, side: _Side, *, owner: str = '', local: bool = False) -> tuple[tuple[str, str], str] | None:
     """Only a standalone assertion over literal inputs and output, with a resolved call."""
-    if not isinstance(test, ast.FunctionDef) or test.decorator_list or test.returns or getattr(test, 'type_params', ()):
+    if not isinstance(test, ast.FunctionDef) or test.decorator_list or getattr(test, 'type_params', ()):
+        return None
+    if test.returns is not None and not (local and isinstance(test.returns, ast.Constant) and test.returns.value is None):
         return None
     receiver = []
     scope = tree.body
     if owner:
         classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
-        if any(node.bases or node.keywords or node.decorator_list or getattr(node, 'type_params', ())
-               or any(not isinstance(stmt, ast.FunctionDef) or not stmt.name.startswith('test') for stmt in node.body)
-               for node in classes):
+        enclosing = next((node for node in classes if node.name == owner and owner.startswith('Test') and test in node.body), None)
+        if enclosing is None or not _plain_test_class(enclosing) or not test.args.args:
             return None
-        if not any(node.name == owner and owner.startswith('Test') and test in node.body for node in classes) or not test.args.args:
+        if not local and any(not _plain_test_class(node)
+                             or any(not isinstance(stmt, ast.FunctionDef) or not stmt.name.startswith('test') for stmt in node.body)
+                             for node in classes):
             return None
         receiver = [ast.arg(arg=test.args.args[0].arg)]
         scope = [node for node in tree.body if node not in classes]
@@ -391,7 +399,8 @@ def _assertion_key(tree: ast.Module, test: _Test, side: _Side, *, owner: str = '
         return None
     if ast.dump(test.args) != ast.dump(ast.arguments(posonlyargs=[], args=receiver, kwonlyargs=[], kw_defaults=[], defaults=[])):
         return None
-    if any(not isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef)) or isinstance(node, ast.FunctionDef) and not node.name.startswith('test') for node in scope):
+    if not local and any(not isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef))
+                         or isinstance(node, ast.FunctionDef) and not node.name.startswith('test') for node in scope):
         return None
     if len(test.body) != 1 or not isinstance(assertion := test.body[0], ast.Assert) or assertion.msg is not None:
         return None
@@ -406,6 +415,39 @@ def _assertion_key(tree: ast.Module, test: _Test, side: _Side, *, owner: str = '
                                          ops=assertion.test.ops, comparators=[expected])
                 return identity, ast.dump(normalized)
     return None
+
+
+def _non_test_context(tree: ast.Module) -> tuple[str, ...]:
+    def is_test(node: ast.stmt) -> bool:
+        return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith('test')
+
+    context = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name.startswith('Test'):
+            node = copy(node)
+            node.body = [member for member in node.body if not is_test(member)]
+        if not is_test(node):
+            context.append(ast.dump(node))
+    return tuple(context)
+
+
+def _local_replacements(old: ast.Module, new: ast.Module, before: dict[str, _Test], after: dict[str, _Test],
+                        base: _Side, current: _Side) -> set[str]:
+    """Compare a rename inside the same file and lexical scope, not across test environments."""
+    missing, extra = before.keys() - after.keys(), after.keys() - before.keys()
+    if not missing or not extra or _non_test_context(old) != _non_test_context(new):
+        return set()
+
+    def key(tree: ast.Module, test: _Test, side: _Side) -> tuple[str, tuple[tuple[str, str], str]] | None:
+        owner = next((node.name for node in tree.body if isinstance(node, ast.ClassDef) and test in node.body), '')
+        if assertion := _assertion_key(tree, test, side, owner=owner, local=True):
+            return owner, assertion
+        return None
+
+    removed = {name: assertion for name in missing if (assertion := key(old, before[name], base))}
+    counts = Counter(removed.values())
+    added = Counter(assertion for name in extra if (assertion := key(new, after[name], current)))
+    return {name for name, assertion in removed.items() if counts[assertion] == added[assertion] == 1}
 
 
 def _test_finding(path: str, name: str, line: int, alive: bool, subject: str | None, candidate: str | None) -> Diagnostic:
@@ -655,6 +697,7 @@ def _diagnostics(base_ref: str, diff_range: str, *, worktree: bool, git: Callabl
     removed_keys: dict[tuple[str, str], tuple[tuple[str, str], str]] = {}
     retained: set[tuple[str, str]] = set()
     fixtures = {Path(item).parent for item in base.paths | current.paths if Path(item).name == 'conftest.py'}
+    edited_fixtures = {Path(item).parent for item in changed | (base.paths ^ current.paths) if Path(item).name == 'conftest.py'}
     sources = [Path(path) for path in changed - current.paths if path.endswith(".py") and not layout.is_test_path(Path(path))]
     programs = [Path(path) for path in current.paths if path.endswith(".py") and not layout.is_test_path(Path(path))]
     for new_path in paths:
@@ -679,12 +722,15 @@ def _diagnostics(base_ref: str, diff_range: str, *, worktree: bool, git: Callabl
         # Keep the legacy demotion, but cite a header only if it really names the path.
         if new_path not in current.paths and _successor(old, path, current):
             moved[path] = _successor(ast.get_docstring(old_tree) or '', path, current)
-        # An autouse fixture or test plugin may change the meaning of the assertion.
-        if any(Path(item).is_relative_to(parent) for parent in fixtures for item in (path, new_path)):
-            continue
         before, after, crossed = _test_pair(old_tree, new_tree)
         try:
-            if _collectable_file(new_path):
+            collectable = _collectable_file(new_path)
+            if collectable and path == new_path and not any(Path(path).is_relative_to(parent) for parent in edited_fixtures):
+                retained.update((path, name) for name in _local_replacements(old_tree, new_tree, before, after, base, current))
+            # Moving across test modules can change fixture/plugin bindings.
+            if any(Path(item).is_relative_to(parent) for parent in fixtures for item in (path, new_path)):
+                continue
+            if collectable:
                 for name, destination in crossed.items():
                     key = _assertion_key(old_tree, before[name], base, owner=name.rpartition('.')[0])
                     if key and key == _assertion_key(new_tree, after[destination], current, owner=destination.rpartition('.')[0]):
